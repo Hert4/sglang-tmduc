@@ -1,0 +1,21 @@
+docker/Dockerfile
+  s_7a1359dd27d626::t_7aca633866ec79 649-656,709-720
+docker/configs/runai_sitecustomize.py
+  s_7a1359dd27d626::t_30993d7c84e2d0 1-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "10a7ab2669e186b8b5b2fc6f3259c24cf2ae5152",
+  "prompts": {},
+  "sessions": {
+    "s_7a1359dd27d626": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80999fb1-fc8d-494f-b4e6-013a06e2de8c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
