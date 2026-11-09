@@ -1,0 +1,19 @@
+python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
+  s_7a1359dd27d626::t_89fd204b8fc049 90-91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "c3a9e6c32e178d3d26b4d8fc5434d69e21e342a8",
+  "prompts": {},
+  "sessions": {
+    "s_7a1359dd27d626": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80999fb1-fc8d-494f-b4e6-013a06e2de8c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
