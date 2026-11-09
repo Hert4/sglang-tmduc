@@ -10,15 +10,10 @@ from sglang.srt.arg_groups.overrides import (
     resolving_view,
     supports_mamba_cache_extra_buffer,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
-
-
-def get_env_backend() -> str:
-    import os
-
-    return os.environ.get("SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND", "python")
 
 
 def handle_mamba_backend(server_args: Any):
@@ -31,57 +26,6 @@ def handle_mamba_backend(server_args: Any):
             "--mamba-max-states-per-path must be -1 (unlimited) or a positive "
             f"integer, got {cfg.mamba_max_states_per_path}."
         )
-
-    if cfg.enable_mamba_tail_replay:
-        if not 0.0 < cfg.mamba_tail_replay_ratio < 1.0:
-            raise ValueError(
-                "--mamba-tail-replay-ratio must be between 0 and 1, got "
-                f"{cfg.mamba_tail_replay_ratio}."
-            )
-        if cfg.mamba_tail_replay_min_tokens < 0:
-            raise ValueError(
-                "--mamba-tail-replay-min-tokens must be non-negative, got "
-                f"{cfg.mamba_tail_replay_min_tokens}."
-            )
-        if cfg.disable_radix_cache:
-            raise ValueError(
-                "--enable-mamba-tail-replay needs the radix cache: it widens a "
-                "prefix match, and there are no matches without it."
-            )
-        if cfg.radix_cache_backend is not None:
-            raise ValueError(
-                "--enable-mamba-tail-replay only supports the built-in unified "
-                f"radix cache; --radix-cache-backend={cfg.radix_cache_backend!r} "
-                "reuses a prefix through its own match path."
-            )
-        if cfg.enable_hierarchical_cache:
-            raise ValueError(
-                "--enable-mamba-tail-replay is not supported together with "
-                "--enable-hierarchical-cache: moving the match anchor past the "
-                "newest cached state is untested against host prefetch and "
-                "load-back. Disable one of them."
-            )
-        # Tail replay rebuilds the recurrent state from an approximation, and
-        # block-sparse prefill drops KV blocks the replay would otherwise read.
-        # Neither is wrong on its own; together the two approximations compound on
-        # exactly the long prompts each is meant to speed up, and nobody has measured
-        # the pair. Warn rather than refuse: the sparse gate may never fire.
-        if getattr(cfg, "prefill_attention_backend", None) == "flashprefill":
-            logger.warning(
-                "--enable-mamba-tail-replay together with the flashprefill "
-                "block-sparse prefill backend stacks two approximations on the same "
-                "request once the sparse gate (--flashprefill-min-sparse-kv-len=%s) "
-                "opens. Measure output quality on prompts longer than that gate "
-                "before trusting the combination.",
-                getattr(cfg, "flashprefill_min_sparse_kv_len", "?"),
-            )
-
-        if get_env_backend() != "python":
-            raise ValueError(
-                "--enable-mamba-tail-replay is implemented in the Python tree "
-                "core; SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND="
-                f"{get_env_backend()!r} would silently ignore it."
-            )
 
     if cfg.enable_mamba_cache_stochastic_rounding:
         if cfg.mamba_ssm_dtype != "float16":
@@ -129,12 +73,10 @@ def handle_mamba_backend(server_args: Any):
 
 
 def handle_int8_mamba_checkpoint(server_args: Any):
-    # The int8 mamba checkpoint pool is only wired into the built-in
-    # MambaRadixCache. The host-offload path (enabled by
-    # --enable-hierarchical-cache) and custom radix-cache backends are NOT
-    # int8-aware: they would read int8 checkpoint slots as bf16 active slots
-    # (wrong pool / out-of-range). Reject the combination up front rather than
-    # silently corrupting state.
+    # The host-offload path (enabled by --enable-hierarchical-cache) and
+    # custom radix-cache backends are NOT int8-aware: they would read int8
+    # checkpoint slots as bf16 active slots (wrong pool / out-of-range).
+    # Reject the combination up front rather than silently corrupting state.
     cfg = resolving_view(server_args)
     if getattr(cfg, "dasc_wmax", 0) and not cfg.enable_int8_mamba_checkpoint:
         raise ValueError(
@@ -155,20 +97,34 @@ def handle_int8_mamba_checkpoint(server_args: Any):
             f"radix cache; --radix-cache-backend={cfg.radix_cache_backend!r} "
             "is not int8-aware. Omit --radix-cache-backend."
         )
+    if cfg.enable_lmcache:
+        raise ValueError(
+            "--enable-int8-mamba-checkpoint is not supported together with "
+            "--enable-lmcache: LMCache is not int8-aware. Disable one of them."
+        )
 
 
-def validate_mamba_extra_buffer(view, model_arch: str, *, mamba_cache_chunk_size_of):
+def _platform_supports_mamba_cache_extra_buffer() -> bool:
+    if current_platform.is_out_of_tree():
+        return current_platform.support_mamba_cache_extra_buffer()
+    platform = get_platform()
+    return (
+        platform.is_cuda
+        or platform.is_musa
+        or platform.is_npu
+        or platform.is_hip
+        or platform.is_xpu
+    )
 
-    assert supports_mamba_cache_extra_buffer(
-        view, model_arch
-    ), f"extra_buffer is not supported for {model_arch}; use no_buffer."
-    assert (
-        get_platform().is_cuda
-        or get_platform().is_musa
-        or get_platform().is_npu
-        or get_platform().is_hip
-        or get_platform().is_xpu
-    ), "extra_buffer needs CUDA/MUSA/NPU/ROCm/XPU (FLA)."
+
+def validate_mamba_extra_buffer(view, hf_config: Any, *, mamba_cache_chunk_size_of):
+
+    assert supports_mamba_cache_extra_buffer(view, hf_config), (
+        f"extra_buffer is not supported for {hf_config.architectures[0]}; use no_buffer."
+    )
+    assert _platform_supports_mamba_cache_extra_buffer(), (
+        "extra_buffer requires platform support for Mamba cache state snapshots."
+    )
     if view.mamba_radix_cache_strategy == "extra_buffer_lazy":
         # The PD-disagg decode pool is not wired for lazy slots.
         assert view.disaggregation_mode == "null", (
@@ -204,9 +160,9 @@ def validate_mamba_extra_buffer(view, model_arch: str, *, mamba_cache_chunk_size
 
 def validate_mamba_no_buffer(view, model_arch: str):
     assert view.page_size in (1, None), "no_buffer only supports page_size=1."
-    assert (
-        view.disable_overlap_schedule
-    ), "no_buffer do not support overlap schedule. Try to set disable_overlap_schedule=True."
-    assert (
-        view.attention_backend != "trtllm_mha"
-    ), "no_buffer do not support trtllm_mha attention backend."
+    assert view.disable_overlap_schedule, (
+        "no_buffer do not support overlap schedule. Try to set disable_overlap_schedule=True."
+    )
+    assert view.attention_backend != "trtllm_mha", (
+        "no_buffer do not support trtllm_mha attention backend."
+    )

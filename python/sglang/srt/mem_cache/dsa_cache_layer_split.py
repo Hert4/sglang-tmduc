@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.ops.attention.dsa import index_buf_accessor
+from sglang.kernels.ops.kvcache import dsa_index_k_cache
 from sglang.srt.layers.cp.utils import get_layer_owner, get_layer_shard_range
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import (
@@ -106,7 +106,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
     ):
         buf = self.get_buffer(layer_id)
         self.pool.prefetch_kv_buffer(layer_id)
-        return index_buf_accessor.GetKAndS.execute(
+        return dsa_index_k_cache.GetKAndS.execute(
             self.pool,
             buf,
             page_indices=page_indices,
@@ -201,9 +201,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         layer_shard_size: int,
         **kwargs,
     ):
-        assert (
-            layer_shard_rank is not None and layer_shard_size > 1
-        ), "LayerSplitDSATokenToKVPool requires layer_shard_size > 1"
+        assert layer_shard_rank is not None and layer_shard_size > 1, (
+            "LayerSplitDSATokenToKVPool requires layer_shard_size > 1"
+        )
         self.layer_shard_rank = layer_shard_rank
         self.layer_shard_size = layer_shard_size
         self.layer_shard_enabled = True
@@ -233,11 +233,6 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         return get_layer_owner(
             self._local_layer_idx(layer_id), self.layer_shard_size, self.layer_num
         )
-
-    def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
-        return self._is_layer_owned(
-            self.start_layer + local_layer_idx
-        ) and super()._should_allocate_index_layer(local_layer_idx)
 
     def _log_layer_shard_plan(self) -> None:
         partitions = []
@@ -427,10 +422,11 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
     def set_mla_kv_buffer(
         self,
         layer: RadixAttention,
-        loc: torch.Tensor,
+        loc_info,
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
     ):
+        loc, _, _ = unwrap_write_loc(loc_info)
         maybe_detect_oob(loc, 0, self.size + self.page_size, "set_mla_kv_buffer (MLA)")
         layer_id = layer.layer_id
         if self.pending_remote_kv_layer_id == layer_id:
@@ -574,15 +570,10 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 kv_cache_cpu[-1].append(kv_cpu)
         current_platform.synchronize()
 
-        cpu_copy = {
+        return {
             "kv": kv_cache_cpu,
             "index_k": self.index_key_cache.cpu_copy(indices),
         }
-        compress_tail = self._get_compress_tail_cpu_copy(req_pool_index)
-        if compress_tail is not None:
-            cpu_copy["tail_k"], cpu_copy["tail_score"] = compress_tail
-        torch.cuda.synchronize()
-        return cpu_copy
 
     def load_cpu_copy(
         self,
@@ -608,9 +599,3 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         current_platform.synchronize()
 
         self.index_key_cache.load_cpu_copy(kv_cache_cpu_dict["index_k"], indices)
-        self._load_compress_tail_cpu_copy(
-            kv_cache_cpu_dict.get("tail_k"),
-            kv_cache_cpu_dict.get("tail_score"),
-            req_pool_index,
-        )
-        torch.cuda.synchronize()

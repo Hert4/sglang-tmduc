@@ -76,6 +76,12 @@ def ghi(sched, recv_req) -> None:
 
 def _tao(sched, req, recv, nhanh) -> List[Any]:
     """Tao cac Req nhanh (chua vao hang doi). [] = khong tao duoc."""
+    # port v0.5.23: Req bo prefix_indices/extend_range (prefix gio la prefix_len + hang req_to_token),
+    # nen chen nhanh vao batch chua port. Tra [] -> goc khong co jev_nhanh, jev.py chay nhanh o ngoai (r6).
+    # ponytail: JEV_ENGINE=1 tam thoi = duong ngoai; port that khi test duoc tren GPU.
+    if not hasattr(req, "prefix_indices"):
+        _ghi_mot("jev_engine: tach nhanh trong scheduler chua port sang v0.5.23, nhanh chay o ngoai")
+        return []
     topk = int(req.sampling_params.custom_params.get("jev_topk", 400))
     dev = sched.req_to_token_pool.req_to_token.device
     p = req.prefix_indices.to(dev)
@@ -135,7 +141,7 @@ def them(sched, can_run_list: List[Any], adder) -> List[Any]:
         if req.rid not in _RECV:
             continue
         L = len(req.origin_input_ids)
-        if req is sched.chunked_req or req.extend_range.end != L:
+        if req is sched.chunked_req or req.extend_end != L:
             continue  # prompt chua nap xong trong luot nay: doi chunk cuoi
         recv = _RECV.pop(req.rid)
         nhanh = _nhanh(req)
@@ -149,7 +155,7 @@ def them(sched, can_run_list: List[Any], adder) -> List[Any]:
             # (128 dong thoi: 50 vs 80 req/s) nen khong dung.
             # KHONG dat skip_radix_cache_insert cho request nao: bi chia chunk thi sglang mat KV chunk truoc (ro KV,
             # server dung). Day moi la nguyen nhan sap 24/09 (r11 dat co nay cho nhanh duong ngoai).
-            or len(req.prefix_indices) > min(L for _, L in nhanh)
+            or req.prefix_len > min(L for _, L in nhanh)
             or req.output_ids
             # r19: goc co anh van tach: nhanh chi tinh hau to (token van ban), phan prompt gom token anh muon KV cua goc
             # r20: tru model M-RoPE (Qwen-VL...): vi tri nhanh khong phai len(goc)+j -> khong tach, jev.py ve duong thuong
@@ -197,9 +203,19 @@ def _mo_mis() -> None:
     P = lrp.SchedulerLogprobResultProcessor
     if getattr(P, "_jev_mis_va", False):
         return
-    goc_is = P._is_multi_item_scoring
-    # chi True khi init_new DA bat MIS cho batch do (_jev_mis_ok); gan co ma batch khong di MIS -> lech so phan tu, assert chet
-    P._is_multi_item_scoring = lambda self, req: (getattr(req, "_jev_mis_ok", False) and req.multi_item_delimiter_indices is not None) or goc_is(self, req)
+    goc_pos = P._scoring_positions
+    # chi khi init_new DA bat MIS cho batch do (_jev_mis_ok); gan co ma batch khong di MIS -> lech so phan tu, assert chet
+    # port v0.5.23: _is_multi_item_scoring -> _scoring_positions (tra chi so cho cat hoac None)
+    def _scoring_positions(self, req):
+        if (
+            getattr(req, "_jev_mis_ok", False)
+            and req.is_prefill_only
+            and req.token_indices_to_pool is None
+            and req.multi_item_delimiter_indices is not None
+        ):
+            return req.multi_item_delimiter_indices
+        return goc_pos(self, req)
+    P._scoring_positions = _scoring_positions
     goc_init = fbi.ForwardBatch.init_new.__func__
 
     def init_new(cls, batch, *a, **k):
@@ -267,8 +283,7 @@ def _gan_mis(batch) -> None:
         cp = getattr(r.sampling_params, "custom_params", None)
         if not (isinstance(cp, dict) and "jev_doc" in cp and r.return_logprob and r.is_prefill_only):
             continue
-        er = getattr(r, "extend_range", None)
-        a, b = (er.start, er.end) if er is not None else (len(r.prefix_indices), len(r.prefix_indices) + r.extend_input_len)
+        a, b = r.prefix_len, r.extend_end  # port v0.5.23: extend_range -> [prefix_len, extend_end)
         rel = [x - a for x in cp["jev_doc"]]
         if rel and all(1 <= x < b - a for x in rel):  # bi chia chunk ma cho cat nam ngoai chunk -> duong thuong
             r.multi_item_delimiter_indices = rel
