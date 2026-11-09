@@ -1,0 +1,19 @@
+python/sglang/kernels/ops/attention/extend_attention.py
+  s_7a1359dd27d626::t_e1f33284202b72 1108-1110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "ffd32849d2f89fdccc6a26ce2200f17de5fd33e4",
+  "prompts": {},
+  "sessions": {
+    "s_7a1359dd27d626": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80999fb1-fc8d-494f-b4e6-013a06e2de8c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
