@@ -1,0 +1,31 @@
+python/sglang/srt/arg_groups/choices.py
+  s_7a1359dd27d626::t_4eb34809980ff6 71-72,204
+python/sglang/srt/arg_groups/fields/exec_.py
+  s_7a1359dd27d626::t_457cb709d0fe74 458-524,665-687
+python/sglang/srt/arg_groups/fields/serving.py
+  s_d3f4fe4ad49d50::t_1e1e9db7ae34e8 62-79
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "b373abbd97a6a4139a619da4ff83bf947b97ce48",
+  "prompts": {},
+  "sessions": {
+    "s_7a1359dd27d626": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80999fb1-fc8d-494f-b4e6-013a06e2de8c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    },
+    "s_d3f4fe4ad49d50": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6c627ba2-3e8a-4db8-99df-6f2405483431",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
