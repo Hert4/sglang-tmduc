@@ -1,0 +1,19 @@
+docker/Dockerfile.misa-thin
+  s_7a1359dd27d626::t_d080fc8b1fc08c 1-21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "0124d279fc536e206b36141c082dfdd0e8b1225f",
+  "prompts": {},
+  "sessions": {
+    "s_7a1359dd27d626": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80999fb1-fc8d-494f-b4e6-013a06e2de8c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
