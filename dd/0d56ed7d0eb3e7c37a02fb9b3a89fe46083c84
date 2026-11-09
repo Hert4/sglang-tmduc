@@ -1,0 +1,47 @@
+python/sglang/kernels/ops/attention/verify_splitkv.py
+  s_7a1359dd27d626::t_2ec83630612d08 234-235,253,461,685-686
+python/sglang/srt/entrypoints/openai/jev.py
+  s_7a1359dd27d626::t_4a24058769936a 92,610,766
+python/sglang/srt/entrypoints/openai/serving_base.py
+  s_7a1359dd27d626::t_f5fc2a6aaf800c 116
+python/sglang/srt/entrypoints/openai/serving_decisions.py
+  s_7a1359dd27d626::t_908aa299e1b895 278,287,300,310,403,405,414
+python/sglang/srt/entrypoints/systemone/serving.py
+  s_7a1359dd27d626::t_1abb1b42262bb0 84,129-130,310-311,331,339,342,419-426,432-433,440,448
+python/sglang/srt/function_call/gemma4_detector.py
+  s_7a1359dd27d626::t_3030142c186cec 120,482-492,498-499
+python/sglang/srt/layers/attention/linear/gdn_backend.py
+  s_7a1359dd27d626::t_f2ebf09b9afd8d 1195
+python/sglang/srt/layers/attention/triton_backend.py
+  s_7a1359dd27d626::t_356186faa7164d 239-240,1851
+python/sglang/srt/managers/jev_engine.py
+  s_7a1359dd27d626::t_7c69c3e3477b5a 168
+python/sglang/srt/mem_cache/memory_pool.py
+  s_7a1359dd27d626::t_633dc32f687a48 749-753,1630,1793
+python/sglang/srt/mem_cache/unified_cache/components/mamba.py
+  s_7a1359dd27d626::t_336d6bb18a51ed 568-570
+python/sglang/srt/mem_cache/unified_radix_cache.py
+  s_7a1359dd27d626::t_4a897d4f109018 3772,3774-3777
+python/sglang/srt/models/gemma4_causal.py
+  s_7a1359dd27d626::t_a2557ca0227d34 59
+python/sglang/srt/models/gemma4_mm.py
+  s_7a1359dd27d626::t_92a15e91083148 1105-1132
+python/sglang/srt/speculative/frozen_kv_mtp_utils.py
+  s_7a1359dd27d626::t_d674c0b735c654 51-52,54,57,79-80,84
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "dd0d56ed7d0eb3e7c37a02fb9b3a89fe46083c84",
+  "prompts": {},
+  "sessions": {
+    "s_7a1359dd27d626": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80999fb1-fc8d-494f-b4e6-013a06e2de8c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
