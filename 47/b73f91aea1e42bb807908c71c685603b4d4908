@@ -1,0 +1,21 @@
+python/sglang/srt/managers/jev_engine.py
+  s_7a1359dd27d626::t_8a5d4ff40182b0 66-71
+test/manual/test_jev_engine_hybrid.py
+  s_7a1359dd27d626::t_3cc488b40e188a 1-32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "47b73f91aea1e42bb807908c71c685603b4d4908",
+  "prompts": {},
+  "sessions": {
+    "s_7a1359dd27d626": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80999fb1-fc8d-494f-b4e6-013a06e2de8c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
