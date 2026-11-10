@@ -544,9 +544,12 @@ def defer(pools):
 
 
 def wrap_graph(graph, tasks):
+    # Every CUDA graph capture calls this; only stepquant runs (tasks from defer) need the package.
+    if not tasks:
+        return graph
     from stepquant.kernels.writeback import WritebackGraph
 
-    return WritebackGraph(graph, tasks, joined=True) if tasks else graph
+    return WritebackGraph(graph, tasks, joined=True)
 
 
 def validate(server_args):

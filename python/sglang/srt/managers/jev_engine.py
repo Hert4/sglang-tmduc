@@ -63,6 +63,12 @@ def _nhanh(req) -> Any:
 def ghi(sched, recv_req) -> None:
     cp = getattr(recv_req.sampling_params, "custom_params", None)
     if isinstance(cp, dict) and (KHOA in cp or "jev_cuts" in cp):
+        # r26 (10/11): model lai mamba (Qwen3.5, is_hybrid_ssm) thi KHONG tach nhanh. Nhanh chi muon duoc KV attention
+        # cua goc, khong muon duoc state mamba o cuoi prompt (dap an sai: x_label_mass 0,1-0,47), va tha() khong tra
+        # slot mamba cua nhanh -> ro, check idle strict lam scheduler chet (prod misa-jev9b-api sap 2 lan vi
+        # /v1/systemone). Goc tra ve khong co jev_nhanh; systemone / jev.py tu cham tung cau qua radix cache.
+        if getattr(sched, "is_hybrid_ssm", False):
+            return
         # ponytail: goc bi huy khi con trong hang doi thi khong bao gio duoc pop; bo ban cu nhat.
         if len(_RECV) >= 4096:
             _RECV.pop(next(iter(_RECV)))
