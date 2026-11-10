@@ -9,11 +9,9 @@ import logging
 import jinja2
 import transformers.utils.chat_template_utils as hf_chat_utils
 
-from sglang.srt.utils import GLM_MEDIA_CONFIG_KEYS, ImageData, VideoData
+from sglang.srt.utils import GLM_MEDIA_CONFIG_KEYS, ImageData
 
 logger = logging.getLogger(__name__)
-
-MEDIA_URL_PART_TYPES = ("image_url", "input_image", "video_url", "audio_url")
 
 # ============================================================================
 # JINJA TEMPLATE CONTENT FORMAT DETECTION
@@ -123,19 +121,7 @@ def detect_jinja_template_content_format(chat_template: str) -> str:
 
 
 def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
-    """Detect templates that associate tool results with tool_calls by tool_call_id.
-
-    Such templates may emit media placeholders in tool_calls order rather than
-    request message order. Templates that sort/group by the tool_call_id string
-    value are intentionally excluded: their order cannot be reproduced from
-    message order alone.
-
-    This is an over-approximation: templates that merely print or validate
-    tool_call_id while rendering in message order (e.g. Mistral) also match.
-    That is safe because canonicalization keeps extraction and rendering
-    consistent for those templates too; it only reorders prompts the client
-    had already sent out of tool_calls order.
-    """
+    """Detect call-ID use so rendered media can be realigned without model-specific allowlists."""
     if not isinstance(chat_template, str):
         return False
 
@@ -165,7 +151,7 @@ def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
         ):
             return True
 
-    attribute_filters = {"map", "rejectattr", "selectattr"}
+    attribute_filters = {"groupby", "map", "rejectattr", "selectattr", "sort"}
     for filter_node in jinja_ast.find_all(jinja2.nodes.Filter):
         if filter_node.name not in attribute_filters:
             continue
@@ -178,38 +164,6 @@ def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
             return True
 
     return False
-
-
-def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
-    if not isinstance(chat_template, str):
-        return False
-
-    jinja_ast = _try_extract_ast(chat_template)
-    if jinja_ast is None:
-        return False
-
-    def is_reasoning_content(node: jinja2.nodes.Node) -> bool:
-        return (
-            isinstance(node, jinja2.nodes.Const) and node.value == "reasoning_content"
-        )
-
-    return (
-        any(
-            node.attr == "reasoning_content"
-            for node in jinja_ast.find_all(jinja2.nodes.Getattr)
-        )
-        or any(
-            is_reasoning_content(node.arg)
-            for node in jinja_ast.find_all(jinja2.nodes.Getitem)
-        )
-        or any(
-            isinstance(call.node, jinja2.nodes.Getattr)
-            and call.node.attr == "get"
-            and call.args
-            and is_reasoning_content(call.args[0])
-            for call in jinja_ast.find_all(jinja2.nodes.Call)
-        )
-    )
 
 
 def process_content_for_template_format(
@@ -261,7 +215,6 @@ def process_content_for_template_format(
                             detail=image_obj.get("detail") or "auto",
                             max_dynamic_patch=mdp,
                             content_hash=image_obj.get("content_hash"),
-                            max_long_side_pixel=image_obj.get("max_long_side_pixel"),
                         )
                     )
 
@@ -277,21 +230,16 @@ def process_content_for_template_format(
                         for key in GLM_MEDIA_CONFIG_KEYS
                         if video_obj.get(key) is not None
                     }
-                    if mdp is not None:
-                        preprocess_kwargs["max_dynamic_patch"] = mdp
-                    max_long_side_pixel = video_obj.get("max_long_side_pixel")
-                    if not preprocess_kwargs and max_long_side_pixel is None:
+                    if not preprocess_kwargs and mdp is None:
                         video_data.append(chunk["video_url"]["url"])
                     else:
-                        # VideoData survives load_video on every processor; a
-                        # plain dict only the GLM consumer understands.
-                        video_data.append(
-                            VideoData(
-                                url=video_obj["url"],
-                                preprocess_kwargs=preprocess_kwargs or None,
-                                max_long_side_pixel=max_long_side_pixel,
-                            )
-                        )
+                        # Keep structured info for backend, but template only sees {"type":"video"}
+                        item = {"url": video_obj["url"]}
+                        if mdp is not None:
+                            item["max_dynamic_patch"] = mdp
+                        if preprocess_kwargs:
+                            item["preprocess_kwargs"] = preprocess_kwargs
+                        video_data.append(item)
                     if chunk.get("modalities"):
                         modalities.append(chunk.get("modalities"))
                     # Normalize to simple 'video' type for template compatibility

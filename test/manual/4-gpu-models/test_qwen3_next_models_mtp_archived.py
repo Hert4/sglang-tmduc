@@ -34,7 +34,7 @@ class TestQwen3NextMTP(GSM8KMixin, KLDivergenceMixin, DefaultServerBase):
         "4",
         "--chunked-prefill-size",
         "2048",
-        "--mamba-radix-cache-strategy",
+        "--mamba-scheduler-strategy",
         "no_buffer",
         "--disable-radix-cache",
     ]

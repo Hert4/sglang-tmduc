@@ -57,6 +57,7 @@ def intel_xpu_benchmark(
 
 
 class TestIntelXPUBackend(CustomTestCase):
+
     @intel_xpu_benchmark(min_throughput=10, mem_fraction_static="0.3")
     def test_latency_qwen_model(self):
         return DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN
@@ -72,14 +73,12 @@ class TestIntelXPUBackend(CustomTestCase):
         [
             "--json-model-override-args",
             '{"num_hidden_layers": 4}',
-            "--attention-backend",
+            "--decode-attention-backend",
             "intel_xpu",
-            "--moe-runner-backend",
-            "triton",  # FP8 is not yet supported in sgl-kernel
         ],
         min_throughput=32,
     )
-    def test_mla_models_with_intel_xpu_attention_backend(self):
+    def test_mla_decode_attention_backend(self):
         return DEFAULT_MODEL_NAME_FOR_TEST_FP8_WITH_MOE
 
 

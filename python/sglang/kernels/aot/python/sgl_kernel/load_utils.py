@@ -167,7 +167,12 @@ def _load_architecture_specific_ops():
 
     # All attempts failed
     cuda_version = torch.version.cuda
-    install_hint = "pip install --upgrade sglang-kernel"
+    if cuda_version and cuda_version.startswith("12"):
+        install_hint = (
+            "pip install sglang-kernel --index-url https://docs.sglang.ai/whl/cu129/"
+        )
+    else:
+        install_hint = "pip install --upgrade sglang-kernel"
 
     error_msg = f"""
 [sgl_kernel] CRITICAL: Could not load any common_ops library!

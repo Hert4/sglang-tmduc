@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 import gc
 import multiprocessing as mp
 import os
@@ -11,18 +9,12 @@ import pickle
 import queue
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalProcessorOutput,
-)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.cuda_vmm_transport_utils import (
-    CudaVmmFeatureTransport,
     CudaVmmMemoryPool,
     CudaVmmPackedTensorTransportProxy,
     _imported_pool_cache_clear,
@@ -31,7 +23,7 @@ from sglang.srt.utils.cuda_vmm_transport_utils import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=36, stage="base-c", runner_config="4-gpu-gb300")
+register_cuda_ci(est_time=60, stage="base-c", runner_config="4-gpu-gb300")
 
 
 class _FabricUnavailableCudaVmmMemoryPool(CudaVmmMemoryPool):
@@ -63,9 +55,13 @@ def _produce_vmm_tensor(proxy_queue, consumer_done, result_queue, mode):
         proxy_queue.put((proxy, expected))
         if not consumer_done.wait(timeout=60):
             raise TimeoutError("consumers did not release the CUDA VMM tensor")
-        pool._recycle_chunks()
-        if pool.occupied_chunks:
-            raise RuntimeError("consumer acknowledgements did not recycle the slice")
+        with pool._lock:
+            pool._recycle_chunks()
+            pool._merge_chunks()
+            if pool.occupied_chunks:
+                raise RuntimeError(
+                    "consumer acknowledgements did not recycle the slice"
+                )
     except Exception as exc:  # noqa: BLE001  # pragma: no cover
         result_queue.put(("error", repr(exc)))
         return
@@ -125,7 +121,6 @@ class TestCudaVmmTransport(CustomTestCase):
             ):
                 torch.cuda.set_device(device)
                 with get_parallel().override(
-                    tp_rank=tp_rank,
                     attn_tp_size=2,
                     attn_tp_rank=tp_rank,
                     attn_cp_size=1,
@@ -161,64 +156,17 @@ class TestCudaVmmTransport(CustomTestCase):
     def test_auto_prefers_fabric_tensor_round_trip_and_recycling(self):
         self._run_round_trip(mode="auto")
 
-    def test_publication_waits_for_source_stream(self):
-        torch.cuda.set_device(0)
-        for mode in ("single", "packed", "async", "async_fallback"):
-            with self.subTest(mode=mode):
-                pool = CudaVmmMemoryPool(4 << 20, 60, 0, 1, allow_posix_fallback=True)
-                transport = object.__new__(CudaVmmFeatureTransport)
-                transport.pool = pool
-                try:
-                    # Make a wrong-stream copy observably read the previous value.
-                    size = 8 << 20 if mode == "async_fallback" else 1024
-                    source = torch.zeros(size, dtype=torch.uint8, device="cuda")
-                    torch.cuda.synchronize()
-                    stream = torch.cuda.Stream()
-                    with concurrent.futures.ThreadPoolExecutor(1) as executor:
-                        transport._publisher_executor = executor
-                        with torch.cuda.stream(stream):
-                            torch.cuda._sleep(200_000_000)
-                            source.fill_(73)
-                            if mode == "single":
-                                proxy = pool.wrap_tensor(source)
-                            elif mode == "packed":
-                                proxy = pool.wrap_tensors([source, source])[0]
-                            else:
-                                item = MultimodalDataItem(
-                                    modality=Modality.IMAGE, feature=source
-                                )
-                                asyncio.run(
-                                    transport.prepare_for_dispatch_async(
-                                        [MultimodalProcessorOutput(mm_items=[item])]
-                                    )
-                                )
-                                proxy = item.feature
-                    result = (
-                        proxy
-                        if isinstance(proxy, torch.Tensor)
-                        else proxy.reconstruct_on_target_device(0)
-                    )
-                    self.assertTrue(
-                        torch.equal(
-                            result.cpu(), torch.full((size,), 73, dtype=torch.uint8)
-                        )
-                    )
-                finally:
-                    torch.cuda.synchronize()
-                    _imported_pool_cache_clear()
-                    pool.shutdown()
-
     def test_reused_chunk_clears_acknowledgements(self):
         pool = CudaVmmMemoryPool(4 << 20, 60, 0, 2, allow_posix_fallback=True)
         try:
             old = pool.wrap_tensor(torch.ones(1024, dtype=torch.uint8, device="cuda:0"))
-            # VMM must bypass the CUDA IPC zero-copy borrow protocol.
-            self.assertIsNone(old.borrow_on_target_device(0))
             pool.memory_pool[old.control_offset : old.control_offset + 8].view(
                 torch.int32
             ).fill_(1)
             torch.cuda.synchronize(0)
-            pool._recycle_chunks()
+            with pool._lock:
+                pool._recycle_chunks()
+                pool._merge_chunks()
 
             pool.wrap_tensor(torch.ones(100, dtype=torch.uint8, device="cuda:0"))
             live = pool.wrap_tensor(torch.ones(256, dtype=torch.uint8, device="cuda:0"))
@@ -227,7 +175,8 @@ class TestCudaVmmTransport(CustomTestCase):
             ].view(torch.int32)
             self.assertTrue(torch.equal(control, torch.zeros_like(control)))
 
-            pool._recycle_chunks()
+            with pool._lock:
+                pool._recycle_chunks()
             self.assertIn(
                 live.control_offset,
                 [chunk.start for chunk in pool.occupied_chunks],
@@ -235,25 +184,24 @@ class TestCudaVmmTransport(CustomTestCase):
         finally:
             pool.shutdown()
 
-    def test_packed_cpu_tensors_round_trip_through_one_shared_buffer(self):
+    def test_packed_tensors_round_trip_through_one_shared_buffer(self):
         pool = CudaVmmMemoryPool(4 << 20, 60, 0, 1, allow_posix_fallback=True)
         sources = [
-            torch.arange(24, dtype=torch.float32).reshape(4, 6).transpose(0, 1),
+            torch.arange(24, dtype=torch.float32, device="cuda:0")
+            .reshape(4, 6)
+            .transpose(0, 1),
             torch.arange(7, dtype=torch.bfloat16),
-            torch.arange(5, dtype=torch.int64),
+            torch.arange(5, dtype=torch.int64, device="cuda:0"),
         ]
         expected = [source.contiguous().cpu() for source in sources]
         proxies = reconstructed = None
         try:
-            with patch.object(
-                pool._publish_stream,
-                "synchronize",
-                wraps=pool._publish_stream.synchronize,
-            ) as synchronize:
+            stream = MagicMock(wraps=torch.cuda.current_stream(0))
+            with patch("torch.cuda.current_stream", return_value=stream):
                 proxies = pool.wrap_tensors(sources)
 
             self.assertIsNotNone(proxies)
-            self.assertEqual(synchronize.call_count, 1)
+            self.assertEqual(stream.synchronize.call_count, 1)
             self.assertEqual(len(pool.occupied_chunks), 1)
             self.assertTrue(
                 all(
@@ -288,7 +236,8 @@ class TestCudaVmmTransport(CustomTestCase):
                     for tensor in reconstructed
                 )
             )
-            pool._recycle_chunks()
+            with pool._lock:
+                pool._recycle_chunks()
             self.assertFalse(pool.occupied_chunks)
         finally:
             del reconstructed, proxies, expected, sources
@@ -388,13 +337,11 @@ class TestCudaVmmTransport(CustomTestCase):
 
     def test_failed_cleanup_sync_quarantines_pool(self):
         pool = CudaVmmMemoryPool(4 << 20, 60, 0, 1, allow_posix_fallback=True)
+        stream = MagicMock()
+        stream.synchronize.side_effect = RuntimeError("forced sync failure")
         try:
             with (
-                patch.object(
-                    pool._publish_stream,
-                    "synchronize",
-                    side_effect=RuntimeError("forced sync failure"),
-                ),
+                patch("torch.cuda.current_stream", return_value=stream),
                 self.assertRaisesRegex(RuntimeError, "forced sync failure"),
             ):
                 pool.wrap_tensor(torch.ones(16, device="cuda:0"))
@@ -412,21 +359,20 @@ class TestCudaVmmTransport(CustomTestCase):
         shutdown_entered = threading.Event()
         shutdown_finished = threading.Event()
         errors = []
-        real_synchronize = pool._publish_stream.synchronize
+        real_stream = torch.cuda.current_stream(0)
+        stream = MagicMock(wraps=real_stream)
 
         def synchronize():
             publisher_entered.set()
             if not allow_publisher_to_finish.wait(timeout=10):
                 raise TimeoutError("publisher was not released")
-            real_synchronize()
+            real_stream.synchronize()
+
+        stream.synchronize.side_effect = synchronize
 
         def publish():
             try:
-                with patch.object(
-                    pool._publish_stream,
-                    "synchronize",
-                    side_effect=synchronize,
-                ):
+                with patch("torch.cuda.current_stream", return_value=stream):
                     pool.wrap_tensor(torch.ones(16, device="cuda:0"))
             except Exception as error:  # pragma: no cover
                 errors.append(error)
@@ -475,7 +421,8 @@ class TestCudaVmmTransport(CustomTestCase):
             ):
                 proxy.reconstruct_on_target_device(0, consumer_count=1)
             torch.cuda.synchronize(0)
-            pool._recycle_chunks()
+            with pool._lock:
+                pool._recycle_chunks()
             self.assertFalse(pool.occupied_chunks)
 
             with (

@@ -10,7 +10,7 @@ from sglang.test.test_utils import (
     DEFAULT_TARGET_MODEL_EAGLE3,
 )
 
-register_cuda_ci(est_time=473, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=691, stage="extra-a", runner_config="1-gpu-large")
 register_amd_ci(est_time=562, suite="extra-a-test-1-gpu-large-amd")
 
 
@@ -52,8 +52,9 @@ _EAGLE3_SPEC_ARGS = [
 
 
 class TestStreamingSessionEagle(StreamingSessionServerBase, StreamingSessionKitMixin):
-    """EAGLE3 spec v2, overlap disabled."""
+    """EAGLE3 spec v2, overlap disabled; inherited count jitters {0, -1} — see kit's note."""
 
+    kv_inherit_offsets = (0, -1)
     model = DEFAULT_TARGET_MODEL_EAGLE3
     extra_args = [
         "--disable-overlap-schedule",
@@ -82,8 +83,10 @@ class TestStreamingSessionEagleRetractLargePage(
     StreamingSessionServerBase, StreamingSessionKitMixin
 ):
     """EAGLE3 spec v2 (overlap disabled) + retract + page=256: max-pressure on
-    `_free_tail` (spec tail + retract alloc-commit gap + page alignment)."""
+    `_free_tail` (spec tail + retract alloc-commit gap + page alignment).
+    Inherited count jitters {0, -1} — see kit's note."""
 
+    kv_inherit_offsets = (0, -1)
     model = DEFAULT_TARGET_MODEL_EAGLE3
     extra_args = [
         "--disable-overlap-schedule",

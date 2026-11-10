@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import requests
 
+from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.run_eval import run_eval
 from sglang.test.server_fixtures.disaggregation_fixture import get_rdma_devices_args
@@ -14,7 +15,6 @@ from sglang.test.test_utils import (
     CustomTestCase,
     is_in_ci,
     popen_launch_server,
-    terminate_and_kill_process_tree,
     try_cached_model,
 )
 
@@ -73,7 +73,7 @@ class TestTP(CustomTestCase):
 
     @classmethod
     def tearDownClass(cls):
-        terminate_and_kill_process_tree(cls.process)
+        kill_process_tree(cls.process.pid)
 
     def test_gsm8k(self):
         args = SimpleNamespace(
@@ -93,7 +93,8 @@ class TestTP(CustomTestCase):
 
 class TestPureDP(TestTP):
     extra_args = [
-        "--attn-dp-size",
+        "--enable-dp-attention",
+        "--dp",
         "4",
     ]
 
@@ -134,7 +135,8 @@ class TestPureDP(TestTP):
 @unittest.skipIf(is_in_ci(), "To reduce the CI execution time.")
 class TestHybridDPTP(TestPureDP):
     extra_args = [
-        "--attn-dp-size",
+        "--enable-dp-attention",
+        "--dp",
         "2",
     ]
 

@@ -5,8 +5,9 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
-from sglang.srt.runtime_context import get_memory
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
@@ -23,21 +24,24 @@ def make_external_event(device_module) -> Optional[torch.cuda.Event]:
 
 
 def maybe_publish_prefill_shared_read_done(
-    model_runner, shared_read_ends: SharedReadEnds, device_module
+    model_runner, forward_batch, device_module
 ) -> None:
-    """Publish prefill read-done at the resolved pre-replay boundary."""
-    if shared_read_ends is not SharedReadEnds.PRE_REPLAY:
+    """Publish prefill read-done after compliant metadata initialization."""
+    if not envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.get():
         return
-    if not model_runner.spec_algorithm.supports_prefill_shared_read_done():
+    if forward_batch.forward_mode != ForwardMode.EXTEND:
         return
-    # Host and storage offload copy a stashed chunk's KV ordered only behind the
-    # schedule stream, so they need the whole-forward barrier.
-    memory = get_memory()
+    # TODO(Jialin): Relax for EAGLE/MTP after validating the later
+    # draft-extend reader's WAR boundary.
     if (
-        memory.enable_hierarchical_cache
-        or memory.hicache_storage_backend is not None
-        or memory.enable_lmcache
+        not model_runner.spec_algorithm.is_none()
+        and not model_runner.spec_algorithm.is_dflash_family()
     ):
+        # Other speculative algorithms may have a later draft-extend reader.
+        return
+    # The record lands right after replay prep, so PRE_REPLAY only.
+    declared = model_runner.attn_backend.shared_read_ends(forward_batch.forward_mode)
+    if declared is not SharedReadEnds.PRE_REPLAY:
         return
     logger.info_once(
         "Prefill shared-read-done fastpath active (%s)",

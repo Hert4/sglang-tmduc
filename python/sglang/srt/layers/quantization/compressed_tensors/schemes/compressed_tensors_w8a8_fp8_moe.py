@@ -26,6 +26,7 @@ from sglang.srt.layers.quantization.utils import (
     per_tensor_dequantize,
     swap_w13_to_w31,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import get_bool_env_var, is_hip, set_weight_attrs
 
 if TYPE_CHECKING:
@@ -48,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 
 class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
+
     def __init__(self, weight_quant, input_quant):
         self.weight_quant = weight_quant
         self.input_quant = input_quant
@@ -97,7 +99,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         if self.block_quant:
             assert self.weight_block_size is not None
             layer.weight_block_size = self.weight_block_size
-            tp_size = layer.moe_tp_size
+            tp_size = get_parallel().tp_size
             block_n, block_k = (
                 self.weight_block_size[0],
                 self.weight_block_size[1],
@@ -218,9 +220,9 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
 
         # INPUT_SCALES
         if self.static_input_scales:
-            assert self.input_quant.strategy == QuantizationStrategy.TENSOR, (
-                "Only per-tensor quantization is supported for static input scales"
-            )
+            assert (
+                self.input_quant.strategy == QuantizationStrategy.TENSOR
+            ), "Only per-tensor quantization is supported for static input scales"
             w13_input_scale = torch.nn.Parameter(
                 torch.ones(num_experts, dtype=torch.float32), requires_grad=False
             )

@@ -24,6 +24,7 @@ TEST_MODEL_MATRIX = {
 
 
 class TestAscendGraphTp1Bf16(CustomTestCase):
+
     @classmethod
     def setUpClass(cls):
         cls.models = TEST_MODEL_MATRIX.keys()
@@ -58,7 +59,7 @@ class TestAscendGraphTp1Bf16(CustomTestCase):
                         num_questions=1319,
                         max_new_tokens=512,
                         parallel=128,
-                        host=self.url.hostname,
+                        host=f"http://{self.url.hostname}",
                         port=int(self.url.port),
                     )
 

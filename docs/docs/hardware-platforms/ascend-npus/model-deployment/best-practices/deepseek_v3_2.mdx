@@ -7,21 +7,21 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for DeepSeek-V3.2 on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [DeepSeek-V3.2 Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On A3 each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
 </Note>
 
 ### Low Latency
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek-V3.2 | Ascend A3 Series Products | 32 | PD Disaggregation | 128k+1k | 26ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32p-in128k-out1k-26ms) |
-| DeepSeek-V3.2 | Ascend A3 Series Products | 32 | PD Disaggregation | 128k+1k | 26ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32p-in128k-out1k-bs8) |
+| DeepSeek-V3.2 | Atlas 800I A3 | 32 | PD Disaggregation | 128k+1k | 26ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32p-in128k-out1k-26ms) |
+| DeepSeek-V3.2 | Atlas 800I A3 | 32 | PD Disaggregation | 128k+1k | 26ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32p-in128k-out1k-bs8) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek-V3.2 | Ascend A3 Series Products | 32 | PD Disaggregation | 128k+1k | 107ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32p-in128k-out1k-bs16) |
+| DeepSeek-V3.2 | Atlas 800I A3 | 32 | PD Disaggregation | 128k+1k | 107ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32p-in128k-out1k-bs16) |
 
 ## Optimal Configuration
 
@@ -31,7 +31,7 @@ On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; 
 
 **Model**: DeepSeek-V3.2
 
-**Hardware**: Ascend A3 Series Products
+**Hardware**: Atlas 800I A3
 
 **Cards**: 32
 
@@ -92,9 +92,9 @@ do
     if [[ "$LOCAL_HOST1" == "${P_IP[$i]}" || "$LOCAL_HOST2" == "${P_IP[$i]}" ]];
     then
         echo "${P_IP[$i]}"
-        export DEEPEP_HCCL_BUFFSIZE=1200
         export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
         export GLOO_SOCKET_IFNAME=<network-interface>
+        export HCCL_BUFFSIZE=1200
         export HCCL_SOCKET_IFNAME=<network-interface>
         export TASK_QUEUE_ENABLE=2
 
@@ -120,8 +120,8 @@ do
         --disaggregation-transfer-backend ascend \
         --disable-cuda-graph \
         --moe-dense-tp-size 1 \
-        --enable-prefill-cp \
-        --cp-strategy zigzag \
+        --enable-nsa-prefill-context-parallel \
+        --nsa-prefill-cp-mode in-seq-split \
         --attn-cp-size 32 \
         --speculative-algorithm NEXTN \
         --speculative-num-steps 1 \
@@ -132,6 +132,7 @@ do
         --trust-remote-code \
         --attention-backend ascend \
         --device npu
+        NODE_RANK=$i
         break
     fi
 done
@@ -142,8 +143,8 @@ do
     if [[ "$LOCAL_HOST1" == "${D_IP[$i]}" || "$LOCAL_HOST2" == "${D_IP[$i]}" ]];
     then
         echo "${D_IP[$i]}"
-        export DEEPEP_HCCL_BUFFSIZE=400
         export GLOO_SOCKET_IFNAME=<network-interface>
+        export HCCL_BUFFSIZE=400
         export HCCL_SOCKET_IFNAME=<network-interface>
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=8
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
@@ -159,9 +160,10 @@ do
         --node-rank $i \
         --nnodes 2 \
         --tp 32 \
-        --attn-dp-size 8 \
+        --dp 8 \
         --ep 32 \
         --moe-dense-tp-size 1 \
+        --enable-dp-attention \
         --enable-dp-lm-head \
         --watchdog-timeout 9000 \
         --mem-fraction-static 0.79 \
@@ -183,6 +185,7 @@ do
         --trust-remote-code \
         --attention-backend ascend \
         --device npu
+        NODE_RANK=$i
         break
     fi
 done
@@ -216,18 +219,17 @@ python -m sglang.bench_serving \
     --host 127.0.0.1 \
     --port 6688 \
     --max-concurrency 8 \
-    --num-prompts 8 \
     --random-input-len 131072 \
     --random-output-len 1024 \
-    --random-range-ratio 1 \
-    --seed 1
+    --num-prompts 8 \
+    --random-range-ratio 1
 ```
 
 ### DeepSeek-V3.2 W8A8 1P1D 32P IN128K OUT1K BS16
 
 **Model**: DeepSeek-V3.2
 
-**Hardware**: Ascend A3 Series Products
+**Hardware**: Atlas 800I A3
 
 **Cards**: 32
 
@@ -288,9 +290,9 @@ do
     if [[ "$LOCAL_HOST1" == "${P_IP[$i]}" || "$LOCAL_HOST2" == "${P_IP[$i]}" ]];
     then
         echo "${P_IP[$i]}"
-        export DEEPEP_HCCL_BUFFSIZE=1200
         export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
         export GLOO_SOCKET_IFNAME=<network-interface>
+        export HCCL_BUFFSIZE=1200
         export HCCL_SOCKET_IFNAME=<network-interface>
         export TASK_QUEUE_ENABLE=2
 
@@ -316,8 +318,8 @@ do
         --disaggregation-transfer-backend ascend \
         --disable-cuda-graph \
         --moe-dense-tp-size 1 \
-        --enable-prefill-cp \
-        --cp-strategy zigzag \
+        --enable-nsa-prefill-context-parallel \
+        --nsa-prefill-cp-mode in-seq-split \
         --attn-cp-size 32 \
         --speculative-algorithm NEXTN \
         --speculative-num-steps 1 \
@@ -328,6 +330,7 @@ do
         --trust-remote-code \
         --attention-backend ascend \
         --device npu
+        NODE_RANK=$i
         break
     fi
 done
@@ -338,8 +341,8 @@ do
     if [[ "$LOCAL_HOST1" == "${D_IP[$i]}" || "$LOCAL_HOST2" == "${D_IP[$i]}" ]];
     then
         echo "${D_IP[$i]}"
-        export DEEPEP_HCCL_BUFFSIZE=400
         export GLOO_SOCKET_IFNAME=<network-interface>
+        export HCCL_BUFFSIZE=400
         export HCCL_SOCKET_IFNAME=<network-interface>
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=8
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
@@ -355,9 +358,10 @@ do
         --node-rank $i \
         --nnodes 2 \
         --tp 32 \
-        --attn-dp-size 8 \
+        --dp 8 \
         --ep 32 \
         --moe-dense-tp-size 1 \
+        --enable-dp-attention \
         --enable-dp-lm-head \
         --watchdog-timeout 9000 \
         --mem-fraction-static 0.79 \
@@ -379,6 +383,7 @@ do
         --trust-remote-code \
         --attention-backend ascend \
         --device npu
+        NODE_RANK=$i
         break
     fi
 done
@@ -412,9 +417,9 @@ python -m sglang.bench_serving \
     --host 127.0.0.1 \
     --port 6688 \
     --max-concurrency 16 \
-    --num-prompts 16 \
     --random-input-len 131072 \
     --random-output-len 1024 \
+    --num-prompts 16 \
     --random-range-ratio 1
 ```
 
@@ -422,7 +427,7 @@ python -m sglang.bench_serving \
 
 **Model**: DeepSeek-V3.2
 
-**Hardware**: Ascend A3 Series Products
+**Hardware**: Atlas 800I A3
 
 **Cards**: 32
 
@@ -483,9 +488,9 @@ do
     if [[ "$LOCAL_HOST1" == "${P_IP[$i]}" || "$LOCAL_HOST2" == "${P_IP[$i]}" ]];
     then
         echo "${P_IP[$i]}"
-        export DEEPEP_HCCL_BUFFSIZE=1200
         export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
         export GLOO_SOCKET_IFNAME=<network-interface>
+        export HCCL_BUFFSIZE=1200
         export HCCL_SOCKET_IFNAME=<network-interface>
         export TASK_QUEUE_ENABLE=2
 
@@ -511,8 +516,8 @@ do
         --disaggregation-transfer-backend ascend \
         --disable-cuda-graph \
         --moe-dense-tp-size 1 \
-        --enable-prefill-cp \
-        --cp-strategy zigzag \
+        --enable-nsa-prefill-context-parallel \
+        --nsa-prefill-cp-mode in-seq-split \
         --attn-cp-size 32 \
         --speculative-algorithm NEXTN \
         --speculative-num-steps 1 \
@@ -523,6 +528,7 @@ do
         --trust-remote-code \
         --attention-backend ascend \
         --device npu
+        NODE_RANK=$i
         break
     fi
 done
@@ -533,8 +539,8 @@ do
     if [[ "$LOCAL_HOST1" == "${D_IP[$i]}" || "$LOCAL_HOST2" == "${D_IP[$i]}" ]];
     then
         echo "${D_IP[$i]}"
-        export DEEPEP_HCCL_BUFFSIZE=400
         export GLOO_SOCKET_IFNAME=<network-interface>
+        export HCCL_BUFFSIZE=400
         export HCCL_SOCKET_IFNAME=<network-interface>
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=8
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
@@ -550,9 +556,10 @@ do
         --node-rank $i \
         --nnodes 2 \
         --tp 32 \
-        --attn-dp-size 8 \
+        --dp 8 \
         --ep 32 \
         --moe-dense-tp-size 1 \
+        --enable-dp-attention \
         --enable-dp-lm-head \
         --watchdog-timeout 9000 \
         --mem-fraction-static 0.79 \
@@ -574,6 +581,7 @@ do
         --trust-remote-code \
         --attention-backend ascend \
         --device npu
+        NODE_RANK=$i
         break
     fi
 done
@@ -607,8 +615,8 @@ python -m sglang.bench_serving \
     --host 127.0.0.1 \
     --port 6688 \
     --max-concurrency 8 \
-    --num-prompts 8 \
     --random-input-len 131072 \
     --random-output-len 1024 \
+    --num-prompts 8 \
     --random-range-ratio 1
 ```

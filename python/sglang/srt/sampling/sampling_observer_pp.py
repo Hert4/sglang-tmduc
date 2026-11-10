@@ -11,8 +11,10 @@ from typing import (
 
 import torch
 
-from sglang.srt.managers.auxiliary_output import DeviceAuxiliaryOutput
-from sglang.srt.sampling.sampling_observer import SamplingObserver
+from sglang.srt.sampling.sampling_observer import (
+    DeviceAuxiliaryOutput,
+    SamplingObserver,
+)
 
 
 @runtime_checkable

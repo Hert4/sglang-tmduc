@@ -34,7 +34,7 @@ class TestMusaDeepSeekV2LiteChatServerSmoke(DefaultServerBase):
         "1",
         "--chunked-prefill-size",
         "-1",
-        "--cuda-graph-backend-prefill=disabled",
+        "--disable-piecewise-cuda-graph",
         "--context-length",
         "4096",
         "--max-total-tokens",

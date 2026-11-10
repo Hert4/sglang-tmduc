@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang.kernels.ops.gemm.router_gate_matvec import (
+from sglang.kernels.ops.moe.router import (
     ROUTER_GATE_MATVEC_MAX_M,
     router_gate_matvec,
 )
@@ -18,24 +18,25 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     is_fp8_fnuz,
 )
 from sglang.srt.configs import KimiLinearConfig
-from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
+from sglang.srt.distributed import (
+    get_pp_group,
+    moe_expert_parallel_all_reduce,
+    moe_tensor_model_parallel_all_reduce,
+)
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-from sglang.srt.layers.layer_boundary import (
-    append_stages,
-    declare_attn,
-    declare_ffn,
-    is_dense_ffn_fully_dp,
+from sglang.srt.layers.communicator import (
+    LayerCommunicator,
+    LayerScatterModes,
+    enable_moe_dense_fully_dp,
 )
-from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
-    LinearParallelGroup,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
@@ -43,15 +44,12 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
+    should_skip_post_experts_all_reduce,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
-from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
-from sglang.srt.layers.multi_gate import (
-    create_multi_gate_mm_indices,
-    multi_gate_triton_kernel,
-)
+from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.layers.moe.utils import is_shared_experts_fusion_disabled
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import (
     block_quant_dequant,
@@ -83,6 +81,7 @@ from sglang.srt.models.deepseek_common.utils import (
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
 from sglang.srt.runtime_context import (
+    get_forward,
     get_parallel,
     get_platform,
     get_stream,
@@ -94,28 +93,22 @@ from sglang.srt.utils import (
     is_cuda,
     is_flashinfer_available,
     log_info_on_rank0,
-    make_pp_layers,
+    make_layers,
 )
 
 _is_fp8_fnuz = is_fp8_fnuz()
 
+if _is_cuda:
+    from sgl_kernel import awq_dequantize
+elif _is_cpu and _is_cpu_amx_available:
+    pass
+elif _is_hip:
+    from sglang.kernels.ops.quantization.awq_triton import (
+        awq_dequantize_triton as awq_dequantize,
+    )
 
-def _get_awq_dequantize():
-    """Load the platform AWQ kernel only when an AWQ tensor needs it."""
-    if _is_cuda:
-        from sglang.kernels.ops.quantization.awq_dequantize import awq_dequantize
-
-        return awq_dequantize
-    if _is_hip:
-        from sglang.kernels.ops.quantization.awq_triton import awq_dequantize_triton
-
-        return awq_dequantize_triton
-    if not (_is_cpu and _is_cpu_amx_available):
-        from vllm._custom_ops import awq_dequantize
-
-        return awq_dequantize
-    return None
-
+elif not (_is_cpu and _is_cpu_amx_available):
+    from vllm._custom_ops import awq_dequantize
 
 _is_flashinfer_available = is_flashinfer_available()
 _is_sm100_supported = is_cuda() and get_platform().is_sm100
@@ -161,6 +154,8 @@ class DsV3MLA(DeepseekV2AttentionMLA):
             alt_stream,
             skip_rope,
         )
+        attn_tp_rank = get_parallel().attn_tp_rank
+        attn_tp_size = get_parallel().attn_tp_size
         self.gated_attention_proj_granularity_type = getattr(
             config, "gated_attention_proj_granularity_type", None
         )
@@ -172,7 +167,8 @@ class DsV3MLA(DeepseekV2AttentionMLA):
                 bias=False,
                 prefix=f"{prefix}.output_gate",
                 quant_config=None,
-                parallel_group="attn_tp",
+                tp_rank=attn_tp_rank,
+                tp_size=attn_tp_size,
             )
         elif self.gated_attention_proj_granularity_type == "element_wise":
             self.g_proj = ColumnParallelLinear(
@@ -180,21 +176,11 @@ class DsV3MLA(DeepseekV2AttentionMLA):
                 self.num_heads * self.v_head_dim,
                 bias=False,
                 prefix=f"{prefix}.output_gate",
-                parallel_group="attn_tp",
+                tp_rank=attn_tp_rank,
+                tp_size=attn_tp_size,
             )
         else:
             self.g_proj = None
-
-        if "mrope_section" in rope_scaling and rope_scaling.get("video_rope", False):
-            rope_scaling["rope_type"] = "default"
-            self.rotary_emb = get_rope(
-                qk_rope_head_dim,
-                rotary_dim=qk_rope_head_dim,
-                max_position=max_position_embeddings,
-                base=rope_theta,
-                rope_scaling=rope_scaling,
-                is_neox_style=not getattr(config, "rope_interleave", True),
-            )
 
     def forward(
         self,
@@ -300,13 +286,15 @@ class BailingMLP(nn.Module):
         prefix: str = "",
         swiglu_limit: Optional[float] = None,
         padded_intermediate_size: Optional[int] = None,
-        *,
-        parallel_group: LinearParallelGroup = "tp",
+        tp_rank: Optional[int] = None,
+        tp_size: Optional[int] = None,
     ) -> None:
         super().__init__()
 
         self.config = config
         self.swiglu_limit = swiglu_limit
+        self.tp_size = tp_size if tp_size is not None else get_parallel().tp_size
+        self.tp_rank = tp_rank if tp_rank is not None else get_parallel().tp_rank
 
         self.intermediate_size = intermediate_size
         self.padded_intermediate_size = padded_intermediate_size or intermediate_size
@@ -317,7 +305,8 @@ class BailingMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.gate_up_proj",
-            parallel_group=parallel_group,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
         self.down_proj = RowParallelLinear(
             self.padded_intermediate_size,
@@ -326,15 +315,15 @@ class BailingMLP(nn.Module):
             quant_config=quant_config,
             reduce_results=reduce_results,
             prefix=f"{prefix}.down_proj",
-            parallel_group=parallel_group,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
 
-        group = self.gate_up_proj.tp_group
-        tp_size = group.world_size if group is not None else 1
-
         if self.padded_intermediate_size > self.intermediate_size:
-            self.padded_size_per_partition = self.padded_intermediate_size // tp_size
-            self.effective_size_per_partition = self.intermediate_size // tp_size
+            self.padded_size_per_partition = (
+                self.padded_intermediate_size // self.tp_size
+            )
+            self.effective_size_per_partition = self.intermediate_size // self.tp_size
             self.pad_size_per_partition = (
                 self.padded_size_per_partition - self.effective_size_per_partition
             )
@@ -421,16 +410,6 @@ class BailingMoEGate(nn.Module):
         return logits
 
 
-def _get_bailing_num_shared_experts(config: PretrainedConfig) -> int:
-    shared_intermediate_size = getattr(
-        config, "moe_shared_expert_intermediate_size", None
-    )
-    num_shared_experts = getattr(config, "num_shared_experts", 0) or 0
-    if shared_intermediate_size is None:
-        return num_shared_experts
-    return max(1, num_shared_experts) if shared_intermediate_size > 0 else 0
-
-
 class BailingMoE(nn.Module):
     @staticmethod
     def _get_swiglu_limit(limit_list, layer_num):
@@ -444,6 +423,7 @@ class BailingMoE(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         layer_id: int = 0,
         prefix: str = "moe",
+        num_fused_shared_experts: int = 0,
         alt_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
@@ -452,19 +432,20 @@ class BailingMoE(nn.Module):
         self.alt_stream = alt_stream
 
         self.tp_size = get_parallel().tp_size
+        self.tp_rank = get_parallel().tp_rank
         self.moe_ep_size = get_parallel().moe_ep_size
         self.moe_tp_size = get_parallel().moe_tp_size
+        self.moe_tp_rank = get_parallel().moe_tp_rank
 
         self.top_k = config.num_experts_per_tok
         self.norm_expert_prob = getattr(config, "norm_topk_prob", False)
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.moe_intermediate_size
-        self.num_shared_experts = _get_bailing_num_shared_experts(config)
+        self.num_shared_experts = getattr(config, "num_shared_experts", 0)
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
         self.score_function = getattr(config, "score_function", None)
-        self.multi_gate = is_bailing_multi_gate_enabled(config)
 
-        self.num_fused_shared_experts = get_num_fused_shared_experts()
+        self.num_fused_shared_experts = num_fused_shared_experts
 
         expert_swiglu_limit_list = getattr(config, "expert_swiglu_limit_list", None)
         share_expert_swiglu_limit_list = getattr(
@@ -477,13 +458,13 @@ class BailingMoE(nn.Module):
             share_expert_swiglu_limit_list, layer_id
         )
 
-        # bf16 here perturbs routing enough to cause output variance, so the
-        # gate dtype follows the checkpoint config; absent means fp32.
-        router_dtype = getattr(config, "router_dtype", None)
-        if router_dtype is None or router_dtype == "fp32":
-            self.router_dtype = torch.float32
-        else:
-            self.router_dtype = torch.bfloat16
+        # Run the MoE gate in bf16. ling-v3's config sets router_dtype="fp32",
+        # but on Hopper that fp32 gate GEMM falls back to a slow sm80 (Ampere)
+        # no-tensor-core path (~7% of decode GPU time). bf16 uses Hopper tensor
+        # cores; the top-k selection re-casts gating logits back to fp32
+        # (see layers/moe/topk.py), so routing stays fp32-stable. Validated on
+        # ling-v3 TP4: accuracy-neutral (greedy), ~17% bs=1 TPOT improvement.
+        self.router_dtype = torch.bfloat16
 
         self.num_expert_group = getattr(config, "n_group", 0)
         self.topk_group = getattr(config, "topk_group", 0)
@@ -508,51 +489,12 @@ class BailingMoE(nn.Module):
             self.gate.expert_bias.data if self.gate.expert_bias is not None else None
         )
 
-        self.image_gate = None
-        self.audio_gate = None
-        self.image_correction_bias = None
-        self.audio_correction_bias = None
-        if self.multi_gate:
-            self.image_gate = BailingMoEGate(
-                config=config,
-                params_dtype=self.router_dtype,
-                prefix=add_prefix("image_gate", prefix),
-            )
-            self.audio_gate = BailingMoEGate(
-                config=config,
-                params_dtype=self.router_dtype,
-                prefix=add_prefix("audio_gate", prefix),
-            )
-            self.image_correction_bias = (
-                self.image_gate.expert_bias.data
-                if self.image_gate.expert_bias is not None
-                else None
-            )
-            self.audio_correction_bias = (
-                self.audio_gate.expert_bias.data
-                if self.audio_gate.expert_bias is not None
-                else None
-            )
-            if any(
-                bias is None
-                for bias in (
-                    self.correction_bias,
-                    self.image_correction_bias,
-                    self.audio_correction_bias,
-                )
-            ):
-                raise ValueError(
-                    "Bailing MultiRouter requires expert bias for text, image, and audio gates"
-                )
-
         if self.score_function is not None:
             assert (
                 self.score_function == "softmax" and self.correction_bias is None
             ) or (
                 self.score_function == "sigmoid" and self.correction_bias is not None
-            ), (
-                "score_function and correction_bias should be in 2 combination (softmax, None) or (sigmoid, not None)"
-            )
+            ), "score_function and correction_bias should be in 2 combination (softmax, None) or (sigmoid, not None)"
 
         self._enable_a2a_moe = not get_moe_a2a_backend().is_none()
 
@@ -560,7 +502,8 @@ class BailingMoE(nn.Module):
         # Non-A2A EP (standard): each GPU computes shared expert, outputs are summed
         # via all_reduce → scale down by 1/ep_size to avoid double counting.
         # Note: A2A EP (DeepEP) + fused shared experts is impossible (expert routing
-        # breaks for the extra shared expert ID), so the fusion veto disables it.
+        # breaks for the extra shared expert ID), so it's auto-disabled in
+        # determine_num_fused_shared_experts().
         fused_shared_experts_scaling_factor = None
         if self.moe_ep_size > 1 and self.num_fused_shared_experts > 0:
             fused_shared_experts_scaling_factor = 1.0 / float(self.moe_ep_size)
@@ -578,37 +521,32 @@ class BailingMoE(nn.Module):
             gemm1_clamp_limit=self.expert_swiglu_limit,
         )
         self.topk = TopK(
-            top_k=self.top_k,
+            top_k=self.top_k + self.num_fused_shared_experts,
             layer_id=self.layer_id,
             use_grouped_topk=self.use_grouped_topk,
             renormalize=self.norm_expert_prob,
             num_expert_group=self.num_expert_group,
             topk_group=self.topk_group,
             correction_bias=self.correction_bias,
-            scoring_func=self.score_function
-            or ("sigmoid" if self.correction_bias is not None else "softmax"),
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=(
                 self.experts.should_fuse_routed_scaling_factor_in_topk
             ),
+            num_fused_shared_experts=self.num_fused_shared_experts,
             fused_shared_experts_scaling_factor=fused_shared_experts_scaling_factor,
             is_fp4_experts=(
                 quant_config is not None
                 and getattr(quant_config, "is_fp4_experts", False)
             ),
         )
-        self.topk.bind_runner_backend(
-            self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
-        )
 
         # Whether to apply routed_scaling_factor at model layer.
         # For A2A MoE paths (e.g., DeepEP), the runner/post_permute does not apply it,
-        # so apply it here unless top-k already folded it into the routed weights.
+        # so apply it here unless the selected runner fuses it into TopK weights.
         # This scales only routed expert output; shared experts are added unscaled.
         self._apply_routed_scaling_factor_on_output = (
             self._enable_a2a_moe
-            and not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
+            and not self.experts.should_fuse_routed_scaling_factor_in_topk
             and self.routed_scaling_factor is not None
             and self.routed_scaling_factor != 1.0
         )
@@ -623,8 +561,10 @@ class BailingMoE(nn.Module):
             # because MoE output is already complete after EP combine.
             # Using tp_size=1 ensures shared output is also complete,
             # so no all-reduce is needed at the MoE level.
+            shared_tp_kwargs = {}
             shared_tp_size = self.tp_size
             if self._enable_a2a_moe:
+                shared_tp_kwargs = dict(tp_rank=0, tp_size=1)
                 shared_tp_size = 1
             padded_intermediate_size = self._compute_padded_intermediate_size(
                 intermediate_size, quant_config, shared_tp_size
@@ -638,7 +578,7 @@ class BailingMoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
                 swiglu_limit=self.share_expert_swiglu_limit,
                 padded_intermediate_size=padded_intermediate_size,
-                parallel_group="replicated" if self._enable_a2a_moe else "tp",
+                **shared_tp_kwargs,
             )
         else:
             self.shared_experts = None
@@ -708,12 +648,11 @@ class BailingMoE(nn.Module):
     ) -> torch.Tensor:
         if self._enable_a2a_moe:
             return self.forward_deepep(hidden_states, forward_batch)
-        return self.forward_normal(hidden_states, forward_batch)
+        return self.forward_normal(hidden_states)
 
     def forward_normal(
         self,
         hidden_states: torch.Tensor,
-        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
@@ -729,16 +668,26 @@ class BailingMoE(nn.Module):
             and get_is_capture_mode()
         ):
             final_hidden_states, shared_output = self.forward_normal_dual_stream(
-                hidden_states, forward_batch
+                hidden_states
             )
         else:
             shared_output = self._forward_shared_experts(hidden_states)
-            final_hidden_states = self._forward_router_experts(
-                hidden_states, forward_batch
-            )
+            final_hidden_states = self._forward_router_experts(hidden_states)
 
         if shared_output is not None:
             final_hidden_states = final_hidden_states + shared_output
+
+        if self.moe_ep_size > 1 and not should_skip_post_experts_all_reduce(
+            is_tp_path=False,
+        ):
+            final_hidden_states = moe_expert_parallel_all_reduce(final_hidden_states)
+
+        if self.moe_tp_size > 1 and not should_skip_post_experts_all_reduce(
+            is_tp_path=True,
+        ):
+            final_hidden_states = moe_tensor_model_parallel_all_reduce(
+                final_hidden_states
+            )
         return final_hidden_states
 
     def _forward_shared_experts(
@@ -748,57 +697,14 @@ class BailingMoE(nn.Module):
             return None
         return self.shared_experts(hidden_states)
 
-    def _forward_gate(
-        self,
-        hidden_states: torch.Tensor,
-        forward_batch: Optional[ForwardBatch],
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if (
-            self.multi_gate
-            and forward_batch is not None
-            and forward_batch.mm_token_modalities is not None
-        ):
-            if forward_batch.mm_token_modalities.shape[0] != hidden_states.shape[0]:
-                raise ValueError(
-                    "Bailing modality metadata must align with MoE tokens: "
-                    f"modalities={forward_batch.mm_token_modalities.shape[0]}, "
-                    f"hidden_states={hidden_states.shape[0]}"
-                )
-            if forward_batch.multi_gate_indices is None:
-                forward_batch.multi_gate_indices = create_multi_gate_mm_indices(
-                    forward_batch.mm_token_modalities
-                )
-            return multi_gate_triton_kernel(
-                hidden_states,
-                forward_batch.multi_gate_indices,
-                self.gate.weight,
-                self.image_gate.weight,
-                self.audio_gate.weight,
-                self.correction_bias,
-                self.image_correction_bias,
-                self.audio_correction_bias,
-            )
-        return self.gate(hidden_states), None
-
-    def _forward_router_experts(
-        self,
-        hidden_states: torch.Tensor,
-        forward_batch: Optional[ForwardBatch],
-    ) -> torch.Tensor:
-        router_logits, dynamic_expert_bias = self._forward_gate(
-            hidden_states, forward_batch
-        )
-        topk_output = self.topk(
-            hidden_states,
-            router_logits,
-            dynamic_expert_bias=dynamic_expert_bias,
-        )
+    def _forward_router_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        router_logits = self.gate(hidden_states)
+        topk_output = self.topk(hidden_states, router_logits)
         return self.experts(hidden_states, topk_output)
 
     def forward_normal_dual_stream(
         self,
         hidden_states: torch.Tensor,
-        forward_batch: Optional[ForwardBatch],
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
@@ -806,9 +712,7 @@ class BailingMoE(nn.Module):
         shared_output = self._forward_shared_experts(hidden_states.clone())
 
         with torch.cuda.stream(self.alt_stream):
-            final_hidden_states = self._forward_router_experts(
-                hidden_states, forward_batch
-            )
+            final_hidden_states = self._forward_router_experts(hidden_states)
 
         current_stream.wait_stream(self.alt_stream)
         return final_hidden_states, shared_output
@@ -827,13 +731,14 @@ class BailingMoE(nn.Module):
             topk_output = self.topk.empty_topk_output(hidden_states.device)
         else:
             shared_output = self._forward_shared_experts(hidden_states)
-            router_logits, dynamic_expert_bias = self._forward_gate(
-                hidden_states, forward_batch
-            )
+            router_logits = self.gate(hidden_states)
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
-                dynamic_expert_bias=dynamic_expert_bias,
+                num_token_non_padded=forward_batch.num_token_non_padded,
+                expert_location_dispatch_info=ExpertLocationDispatchInfo.init_new(
+                    layer_id=self.layer_id,
+                ),
             )
         final_hidden_states = self.experts(hidden_states, topk_output)
 
@@ -950,7 +855,6 @@ class BailingMoEAttention(nn.Module):
             bias=config.use_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
-            reduce_results=False,
         )
         if hasattr(config, "rotary_dim"):
             self.rotary_dim = config.rotary_dim
@@ -1012,6 +916,7 @@ class BailingMoELinearDecoderLayer(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         layer_id: int = 0,
         prefix: str = "layer",
+        num_fused_shared_experts: int = 0,
         is_nextn: bool = False,
         alt_stream: Optional[torch.cuda.Stream] = None,
     ) -> None:
@@ -1045,7 +950,7 @@ class BailingMoELinearDecoderLayer(nn.Module):
                     kv_lora_rank=config.kv_lora_rank,
                     rope_theta=config.rope_parameters.get("rope_theta", 600000),
                     rope_scaling=config.rope_parameters,
-                    max_position_embeddings=config.max_position_embeddings,
+                    max_position_embeddings=262144,
                     quant_config=quant_config,
                     layer_id=layer_id,
                     reduce_results=False,
@@ -1068,9 +973,21 @@ class BailingMoELinearDecoderLayer(nn.Module):
 
         self.expert_num = config.num_experts
         self.hidden_size = config.hidden_size
-        attn, ffn = self.stage_facts(config, self.layer_id, is_nextn=is_nextn)
-        self.is_layer_sparse = ffn.sparse
-        mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
+        is_moe_layer = is_nextn or (
+            not (self.expert_num == 1)
+            and (self.layer_id >= config.first_k_dense_replace)
+        )
+        self.is_layer_sparse = is_moe_layer
+        is_previous_moe_layer = not (self.expert_num == 1) and (
+            self.layer_id - 1 >= config.first_k_dense_replace
+        )
+        is_next_layer_sparse = not (self.expert_num == 1) and (
+            self.layer_id + 1 >= config.first_k_dense_replace
+        )
+        if enable_moe_dense_fully_dp():
+            mlp_tp_rank, mlp_tp_size = 0, 1
+        else:
+            mlp_tp_rank, mlp_tp_size = None, None
 
         if self.expert_num == 1:
             self.mlp = BailingMLP(
@@ -1079,8 +996,8 @@ class BailingMoELinearDecoderLayer(nn.Module):
                 config=config,
                 quant_config=quant_config,
                 prefix=prefix,
-                parallel_group=mlp_parallel_group,
-                reduce_results=False,
+                tp_rank=mlp_tp_rank,
+                tp_size=mlp_tp_size,
             )
         else:
             if is_nextn or self.layer_id >= config.first_k_dense_replace:
@@ -1089,6 +1006,7 @@ class BailingMoELinearDecoderLayer(nn.Module):
                     quant_config=quant_config,
                     layer_id=self.layer_id,
                     prefix=prefix,
+                    num_fused_shared_experts=num_fused_shared_experts,
                     alt_stream=alt_stream,
                 )
             else:
@@ -1098,41 +1016,34 @@ class BailingMoELinearDecoderLayer(nn.Module):
                     config=config,
                     quant_config=quant_config,
                     prefix=prefix,
-                    parallel_group=mlp_parallel_group,
-                    reduce_results=False,
+                    tp_rank=mlp_tp_rank,
+                    tp_size=mlp_tp_size,
                 )
         rms_norm_eps = float(getattr(config, "rms_norm_eps", 1e-5))
         self.input_layernorm = RMSNorm(self.hidden_size, eps=rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(self.hidden_size, eps=rms_norm_eps)
 
-        self.attn_boundary, self.ffn_boundary = append_stages(
-            (
-                attn,
-                self.input_layernorm,
-                {
-                    "qkv_latent_func": self.attention.prepare_qkv_latent
-                    if self.attention_type == 1 and self.use_mla
-                    else None
-                },
-            ),
-            (ffn, self.post_attention_layernorm),
+        self.layer_scatter_modes = LayerScatterModes.init_new(
+            layer_id=layer_id,
+            # NextN wraps a single decoder layer whose checkpoint prefix is the
+            # post-model layer id. Treat it as a one-layer model for scatter-mode
+            # planning so A2A/DeepEP outputs are gathered before logits.
+            num_layers=1 if is_nextn else config.num_hidden_layers,
+            is_layer_sparse=is_moe_layer,
+            is_previous_layer_sparse=is_previous_moe_layer,
+            is_next_layer_sparse=is_next_layer_sparse,
         )
 
-    @staticmethod
-    def stage_facts(config: PretrainedConfig, layer_id: int, is_nextn: bool = False):
-        """The stages the layer at ``layer_id`` declares, from the config: the
-        model's shared declaration function (see make_layers)."""
-        is_moe_layer = is_nextn or (
-            not (config.num_experts == 1) and (layer_id >= config.first_k_dense_replace)
-        )
-        is_next_layer_sparse = not (config.num_experts == 1) and (
-            layer_id + 1 >= config.first_k_dense_replace
-        )
-        return (
-            declare_attn(),
-            declare_ffn(
-                sparse=is_moe_layer,
-                next_layer_sparse=is_next_layer_sparse,
+        self.layer_communicator = LayerCommunicator(
+            layer_scatter_modes=self.layer_scatter_modes,
+            input_layernorm=self.input_layernorm,
+            post_attention_layernorm=self.post_attention_layernorm,
+            allow_reduce_scatter=True,
+            is_last_layer=(is_nextn or layer_id == config.num_hidden_layers - 1),
+            qkv_latent_func=(
+                self.attention.prepare_qkv_latent
+                if self.attention_type == 1 and self.use_mla
+                else None
             ),
         )
 
@@ -1142,12 +1053,12 @@ class BailingMoELinearDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        residual: Optional[torch.Tensor],
         zero_allocator: BumpAllocator,
-        capture_output=None,
         **kwargs,
-    ) -> torch.Tensor:
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden_states, residual = self.layer_communicator.prepare_attn(
+            hidden_states, residual, forward_batch
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -1172,21 +1083,41 @@ class BailingMoELinearDecoderLayer(nn.Module):
                     forward_batch=forward_batch,
                 )
 
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states, residual = self.layer_communicator.prepare_mlp(
+            hidden_states, residual, forward_batch
+        )
 
-        if not (
-            is_dense_ffn_fully_dp()
-            and (not self.is_layer_sparse)
-            and hidden_states.shape[0] == 0
-        ):
-            hidden_states = self.mlp(
-                hidden_states,
-                forward_batch=forward_batch,
+        fuse_mlp_allreduce = (
+            self.layer_communicator.should_fuse_mlp_allreduce_with_next_layer(
+                forward_batch
             )
-        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        )
+        mlp_reduce_scatter = self.layer_communicator.should_use_reduce_scatter(
+            forward_batch
+        )
 
-        return hidden_states
+        with get_forward().scoped(
+            fuse_mlp_allreduce=fuse_mlp_allreduce,
+            mlp_reduce_scatter=mlp_reduce_scatter,
+        ):
+            if not (
+                enable_moe_dense_fully_dp()
+                and (not self.is_layer_sparse)
+                and hidden_states.shape[0] == 0
+            ):
+                hidden_states = self.mlp(
+                    hidden_states,
+                    forward_batch=forward_batch,
+                )
+
+        if fuse_mlp_allreduce:
+            hidden_states._sglang_needs_allreduce_fusion = True
+        else:
+            hidden_states, residual = self.layer_communicator.postprocess_layer(
+                hidden_states, residual, forward_batch
+            )
+
+        return hidden_states, residual
 
     @staticmethod
     def shared_moe_coefficient_loader(
@@ -1204,9 +1135,10 @@ class BailingMoELinearModel(nn.Module):
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        num_fused_shared_experts: int = 0,
     ) -> None:
         super().__init__()
-        self.pp_group = get_parallel().pp_group
+        self.pp_group = get_pp_group()
         self.config = config
         self.vocab_size = config.vocab_size
         self.embed_dim = config.hidden_size
@@ -1224,14 +1156,9 @@ class BailingMoELinearModel(nn.Module):
         assert (
             isinstance(self.layer_group_size, list)
             or self.num_layers % self.layer_group_size == 0
-        ), (
-            f"num_layers={self.num_layers} must be divided by layer_group_size={self.layer_group_size}"
-        )
+        ), f"num_layers={self.num_layers} must be divided by layer_group_size={self.layer_group_size}"
 
-        keep_word_embeddings = self.pp_group.is_first_rank or (
-            config.tie_word_embeddings and self.pp_group.is_last_rank
-        )
-        if keep_word_embeddings:
+        if self.pp_group.is_first_rank:
             self.word_embeddings = VocabParallelEmbedding(
                 self.vocab_size,
                 self.embed_dim,
@@ -1251,6 +1178,7 @@ class BailingMoELinearModel(nn.Module):
             decoder_kwargs = {
                 "quant_config": quant_config,
                 "layer_id": layer_idx,
+                "num_fused_shared_experts": num_fused_shared_experts,
             }
             return BailingMoELinearDecoderLayer(
                 layer_config,
@@ -1259,13 +1187,12 @@ class BailingMoELinearModel(nn.Module):
                 alt_stream=self.alt_stream,
             )
 
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
+        self.layers, self.start_layer, self.end_layer = make_layers(
             self.num_layers,
             layer_fn,
+            pp_rank=self.pp_group.rank_in_group,
+            pp_size=self.pp_group.world_size,
             prefix=f"{prefix}.layers",
-            stage_facts=lambda idx: BailingMoELinearDecoderLayer.stage_facts(
-                config, idx
-            ),
         )
 
         linear_layer_nums = sum(
@@ -1295,23 +1222,22 @@ class BailingMoELinearModel(nn.Module):
         input_ids: Optional[torch.Tensor],
         positions: torch.Tensor,
         forward_batch: Optional[ForwardBatch] = None,
-        input_embeds: Optional[torch.Tensor] = None,
+        inputs_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
         if self.pp_group.is_first_rank:
-            if input_embeds is None:
+            if inputs_embeds is None:
                 hidden_states = self.word_embeddings(input_ids)
             else:
-                hidden_states = input_embeds
-            residual_batch.start(forward_batch)
+                hidden_states = inputs_embeds
+            residual = None
         else:
             assert pp_proxy_tensors is not None
-            hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
-                pp_proxy_tensors, forward_batch
-            )
+            hidden_states = pp_proxy_tensors["hidden_states"]
+            residual = pp_proxy_tensors["residual"]
 
         total_num_layers = self.end_layer - self.start_layer
-        device = hidden_states.device
+        device = inputs_embeds.device if inputs_embeds is not None else input_ids.device
         zero_allocator = BumpAllocator(
             buffer_size=total_num_layers * 2 * (2 if forward_batch.can_run_tbo else 1),
             dtype=torch.float32,
@@ -1333,40 +1259,38 @@ class BailingMoELinearModel(nn.Module):
             and capture_mode.need_capture()
         )
         if capture_aux:
-            dspark_aux_hidden_states = AuxHiddenStateList()
-
-            def capture_output(value, *, owned=False):
-                if value.shape[0] != 0:
-                    dspark_aux_hidden_states.capture(value, owned=owned)
+            dspark_aux_hidden_states: List[torch.Tensor] = []
 
         for i in range(self.start_layer, self.end_layer):
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 layer = self.layers[i]
-                hidden_states = layer(
+                hidden_states, residual = layer(
                     hidden_states=hidden_states,
                     positions=positions,
                     forward_batch=forward_batch,
+                    residual=residual,
                     zero_allocator=zero_allocator,
-                    capture_output=capture_output
-                    if capture_aux
-                    and i > self.start_layer
-                    and (i - 1 in self.layers_to_capture)
-                    else None,
                 )
+                if (
+                    capture_aux
+                    and i in self.layers_to_capture
+                    and hidden_states.shape[0] != 0
+                ):
+                    if residual is None:
+                        dspark_aux_hidden_states.append(hidden_states)
+                    else:
+                        dspark_aux_hidden_states.append(hidden_states + residual)
 
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            return PPProxyTensors(
+                {"hidden_states": hidden_states, "residual": residual}
+            )
         else:
-            hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
-                hidden_states = residual_batch.final_norm(
-                    hidden_states,
-                    forward_batch,
-                    self.norm,
-                    capture=capture_output
-                    if capture_aux and self.end_layer - 1 in self.layers_to_capture
-                    else None,
-                )
+                if residual is None:
+                    hidden_states = self.norm(hidden_states)
+                else:
+                    hidden_states, _ = self.norm(hidden_states, residual)
             if capture_aux and len(dspark_aux_hidden_states) > 0:
                 return hidden_states, dspark_aux_hidden_states
             return hidden_states
@@ -1382,18 +1306,19 @@ class BailingMoeV3ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
 
-        self.pp_group = get_parallel().pp_group
+        self.pp_group = get_pp_group()
         self.config = config
         self.quant_config = quant_config
+        self.tp_size = get_parallel().tp_size
 
-        # The weight loader reads this after the build.
-        self.num_fused_shared_experts = get_num_fused_shared_experts()
-        self.log_shared_experts_fusion()
+        # Determine num_fused_shared_experts
+        self.determine_num_fused_shared_experts()
 
         self.model = BailingMoELinearModel(
             self.config,
             quant_config,
             prefix=add_prefix("model", prefix),
+            num_fused_shared_experts=self.num_fused_shared_experts,
         )
 
         if self.pp_group.is_last_rank:
@@ -1432,7 +1357,7 @@ class BailingMoeV3ForCausalLM(nn.Module):
         quant_config,
         expected_architecture="BailingMoeV3ForCausalLM",
     ):
-        num_shared_experts = _get_bailing_num_shared_experts(hf_config)
+        num_shared_experts = getattr(hf_config, "num_shared_experts", 0)
         if num_shared_experts == 0:
             return None
         if not get_moe_a2a_backend().is_none():
@@ -1514,25 +1439,26 @@ class BailingMoeV3ForCausalLM(nn.Module):
                     )
         return None
 
-    @classmethod
-    def num_fusable_shared_experts(cls, hf_config) -> int:
-        """Shared experts fused as routed slots when fusion is on."""
-        num_shared_experts = _get_bailing_num_shared_experts(hf_config)
+    def determine_num_fused_shared_experts(self):
+        self.num_fused_shared_experts = (
+            0
+            if is_shared_experts_fusion_disabled()
+            else getattr(self.config, "num_shared_experts", 0)
+        )
+        if self.num_fused_shared_experts == 0:
+            return
+
         # Safety check: current CUDA implementation only supports num_fused_shared_experts == 1.
         # The grouped_topk_gpu and _post_process_topk_ids functions only handle the last column,
         # which is incorrect when num_fused_shared_experts > 1.
         # AMD platform with aiter handles this correctly via fused_append_shared_experts kernel.
-        if num_shared_experts > 1 and not _is_hip:
+        if self.num_fused_shared_experts > 1 and not _is_hip:
             raise ValueError(
-                f"num_fused_shared_experts > 1 ({num_shared_experts}) is not "
+                f"num_fused_shared_experts > 1 ({self.num_fused_shared_experts}) is not "
                 f"supported on CUDA platform. The current TopK implementation only handles "
                 f"one fused shared expert. AMD platform with aiter supports multiple shared experts."
             )
-        return num_shared_experts
 
-    def log_shared_experts_fusion(self):
-        if self.num_fused_shared_experts == 0:
-            return
         moe_ep_size = get_parallel().moe_ep_size
         if moe_ep_size > 1:
             log_info_on_rank0(
@@ -1571,11 +1497,6 @@ class BailingMoeV3ForCausalLM(nn.Module):
             if not hasattr(self_attn, "kv_b_proj"):
                 continue
             if hasattr(self_attn.kv_b_proj, "qweight"):
-                awq_dequantize = _get_awq_dequantize()
-                if awq_dequantize is None:
-                    raise RuntimeError(
-                        "AWQ dequantization is unavailable on this CPU platform"
-                    )
                 if _is_cuda or _is_hip:
                     w = awq_dequantize(
                         self_attn.kv_b_proj.qweight,
@@ -1753,13 +1674,13 @@ class BailingMoeV3ForCausalLM(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
-        input_embeds: Optional[torch.Tensor] = None,
+        inputs_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
         hidden_states = self.model(
             input_ids=input_ids,
             positions=positions,
-            input_embeds=input_embeds,
+            inputs_embeds=inputs_embeds,
             forward_batch=forward_batch,
             pp_proxy_tensors=pp_proxy_tensors,
         )

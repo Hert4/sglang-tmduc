@@ -11,15 +11,12 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_int8 import (
-    ComfyInt8EmbeddingMethod,
-    is_comfy_int8_embedding,
-)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a8 import (
+    KitchenInt8EmbeddingMethod,
     KitchenW4A8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
@@ -52,11 +49,14 @@ class KitchenW4A8Config(QuantizationConfig):
 
         for prefix, marker in layer_markers.items():
             marker_format = marker.get("format")
-            if is_comfy_int8_embedding(marker):
+            if marker_format == "int8_tensorwise" and marker.get(
+                "_is_tensorwise_scalar"
+            ):
                 continue
             if marker_format != "asym_w4a8_int8":
                 raise ValueError(
-                    f"Unsupported Comfy W4A8 format for {prefix!r}: {marker_format!r}"
+                    f"Unsupported Comfy W4A8 format for {prefix!r}: "
+                    f"{marker_format!r}"
                 )
             if marker.get("convrot") is not True:
                 raise ValueError(
@@ -93,14 +93,14 @@ class KitchenW4A8Config(QuantizationConfig):
         if isinstance(layer, VocabParallelEmbedding):
             if marker is None:
                 return None
-            if not is_comfy_int8_embedding(marker):
+            if marker.get("format") != "int8_tensorwise" or not marker.get(
+                "_is_tensorwise_scalar"
+            ):
                 raise ValueError(
                     f"Unsupported quantized embedding marker for {prefix!r}: {marker}"
                 )
             self.selected.append(prefix)
-            return ComfyInt8EmbeddingMethod(
-                tensorwise=bool(marker.get("_is_tensorwise_scalar"))
-            )
+            return KitchenInt8EmbeddingMethod()
         if not isinstance(layer, LinearBase):
             return None
         if marker is None:
@@ -150,5 +150,13 @@ class KitchenW4A8Config(QuantizationConfig):
             int(marker.get("convrot_groupsize", 256)),
         )
 
+    def get_scaled_act_names(self) -> list[str]:
+        return []
+
     def quantizes_embedding(self, prefix: str) -> bool:
-        return is_comfy_int8_embedding(self.layer_markers.get(prefix))
+        marker = self.layer_markers.get(prefix)
+        return bool(
+            marker is not None
+            and marker.get("format") == "int8_tensorwise"
+            and marker.get("_is_tensorwise_scalar")
+        )

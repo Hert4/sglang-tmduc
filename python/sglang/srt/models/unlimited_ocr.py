@@ -1,7 +1,6 @@
 """Standalone UNLIMITED-OCR model (SAM + CLIP vision encoders, Deepseek backbone)."""
 
 import logging
-from array import array
 from typing import Iterable, List, Optional, Set, Tuple, TypeAlias, Union
 
 import torch
@@ -10,8 +9,8 @@ from torch import Tensor, nn
 from sglang.srt.configs.unlimited_ocr import UnlimitedVLConfig
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
+    MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
-    pad_mm_tokens,
 )
 from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -182,7 +181,7 @@ class UnlimitedOCRForCausalLM(nn.Module):
         if pixel_values is not None:
             if not isinstance(pixel_values, (torch.Tensor, list)):
                 raise ValueError(
-                    f"Incorrect type of pixel values. Got type: {type(pixel_values)}"
+                    "Incorrect type of pixel values. " f"Got type: {type(pixel_values)}"
                 )
             if not isinstance(images_spatial_crop, (torch.Tensor, list)):
                 raise ValueError(
@@ -191,7 +190,7 @@ class UnlimitedOCRForCausalLM(nn.Module):
                 )
             if not isinstance(images_crop, (torch.Tensor, list)):
                 raise ValueError(
-                    f"Incorrect type of image crop. Got type: {type(images_crop)}"
+                    "Incorrect type of image crop. " f"Got type: {type(images_crop)}"
                 )
             return [pixel_values, images_crop, images_spatial_crop]
 
@@ -312,9 +311,10 @@ class UnlimitedOCRForCausalLM(nn.Module):
             )
         return inputs_embeds
 
-    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
+    def pad_input_ids(self, input_ids: List[int], mm_inputs: MultimodalInputs):
         """Pad input token IDs with multimodal placeholder tokens."""
-        return pad_mm_tokens(input_ids, mm_inputs)
+        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
+        return pattern.pad_input_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         """Extract vision features from multimodal data items."""

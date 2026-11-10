@@ -1,4 +1,7 @@
-"""Config-time override declarations for llama4."""
+"""Config-time override declarations for llama4.
+
+Architectures: Llama4ForCausalLM, Llama4ForConditionalGeneration.
+"""
 
 import logging
 from typing import Any, Dict

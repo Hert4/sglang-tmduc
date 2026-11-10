@@ -7,10 +7,7 @@ import pytest
 import torch
 import triton
 
-from sglang.kernels.ops.attention.dsv4 import (
-    CompressorDecodePlan,
-    CompressorPrefillPlan,
-)
+from sglang.kernels.ops.attention.dsv4 import compress_forward
 from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.deepseek_v4.common import (
@@ -19,8 +16,6 @@ from sglang.test.kernels.deepseek_v4.common import (
     make_legacy_context,
     make_paged_context,
     make_state_pool,
-    run_compress_decode,
-    run_compress_prefill,
     to_seq_extend,
 )
 
@@ -73,6 +68,44 @@ def _gt_compress(
 # -----------------------------------------------------------------------------
 
 
+def _run_prefill(
+    ctx: Context,
+    pool: torch.Tensor,
+    kv_score_input: torch.Tensor,
+    ape: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+    extend_lens_cpu: torch.Tensor,
+) -> torch.Tensor:
+    num_q = int(extend_lens_cpu.sum().item())
+    plan = ctx.make_prefill_plan(seq_lens_cpu, extend_lens_cpu, num_q)
+    return compress_forward(
+        pool,
+        kv_score_input,
+        ape,
+        plan,
+        head_dim=ctx.head_dim,
+        compress_ratio=RATIO,
+    )
+
+
+def _run_decode(
+    ctx: Context,
+    pool: torch.Tensor,
+    kv_score_input: torch.Tensor,
+    ape: torch.Tensor,
+    seq_lens_gpu: torch.Tensor,
+) -> torch.Tensor:
+    plan = ctx.make_decode_plan(seq_lens_gpu)
+    return compress_forward(
+        pool,
+        kv_score_input,
+        ape,
+        plan,
+        head_dim=ctx.head_dim,
+        compress_ratio=RATIO,
+    )
+
+
 def _make_inputs(
     num_q: int, head_dim: int, seed: int
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -87,91 +120,6 @@ def _make_inputs(
 # -----------------------------------------------------------------------------
 # Tests
 # -----------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("ring_size", [8, 16])
-@pytest.mark.parametrize(
-    ("gpu_inputs", "use_cuda_graph"),
-    [(False, False), (True, False), (True, True)],
-)
-def test_unified_request_ring_plans_ignore_full_to_state(
-    ring_size: int, gpu_inputs: bool, use_cuda_graph: bool
-) -> None:
-    """C4 plans must address state by request slot, not the full-cache map."""
-    device = torch.device(get_device())
-    req_pool_indices = torch.tensor([2, 5], dtype=torch.int64, device=device)
-    req_to_token = torch.zeros((6, 16), dtype=torch.int32, device=device)
-    full_to_state = torch.zeros(1, dtype=torch.int64, device=device)
-    seq_lens = torch.tensor([8, 12], dtype=torch.int64)
-    extend_lens = torch.tensor([4, 4], dtype=torch.int64)
-    if gpu_inputs:
-        seq_lens = seq_lens.to(device)
-        extend_lens = extend_lens.to(device)
-
-    prefill = CompressorPrefillPlan.generate(
-        compress_ratio=RATIO,
-        req_pool_indices=req_pool_indices,
-        seq_lens=seq_lens,
-        extend_lens=extend_lens,
-        req_to_token=req_to_token,
-        full_to_state=full_to_state,
-        swa_page_size=256,
-        ring_size=ring_size,
-        num_q_tokens=8,
-        use_cuda_graph=use_cuda_graph,
-        use_req_ring=True,
-    )
-    plan_c = prefill.plan_c.view(torch.int32).reshape(-1, 4).cpu()
-    plan_w = prefill.plan_w.view(torch.int32).reshape(-1, 2).cpu()
-
-    valid_c = plan_c[plan_c[:, 2] >= 0]
-    got_reads = {
-        int(row[1].item()) & 0xFFFF: (int(row[2].item()), int(row[3].item()))
-        for row in valid_c
-    }
-    expected_reads = {
-        3: (
-            (2 * ring_size + 3 % ring_size) // RATIO,
-            (2 * ring_size + 7 % ring_size) // RATIO,
-        ),
-        7: (
-            (5 * ring_size + 7 % ring_size) // RATIO,
-            (5 * ring_size + 11 % ring_size) // RATIO,
-        ),
-    }
-    assert got_reads == expected_reads
-
-    valid_w = plan_w[plan_w[:, 1] >= 0]
-    got_writes = {int(row[0].item()): int(row[1].item()) for row in valid_w}
-    expected_writes = {
-        **{j: 2 * ring_size + (4 + j) % ring_size for j in range(4)},
-        **{4 + j: 5 * ring_size + (8 + j) % ring_size for j in range(4)},
-    }
-    assert got_writes == expected_writes
-    assert {got_writes[j] for j in range(4)}.isdisjoint(
-        {got_writes[j] for j in range(4, 8)}
-    )
-
-    decode = CompressorDecodePlan.generate(
-        compress_ratio=RATIO,
-        req_pool_indices=req_pool_indices,
-        req_to_token=req_to_token,
-        full_to_state=full_to_state,
-        seq_lens=torch.tensor([8, 12], dtype=torch.int64, device=device),
-        swa_page_size=256,
-        ring_size=ring_size,
-        use_req_ring=True,
-    )
-    got_decode = decode.plan_d.view(torch.int32).reshape(-1, 4).cpu()
-    expected_decode = torch.tensor(
-        [
-            [8, 2 * ring_size + 7 % ring_size, *expected_reads[3]],
-            [12, 5 * ring_size + 11 % ring_size, *expected_reads[7]],
-        ],
-        dtype=torch.int32,
-    )
-    assert torch.equal(got_decode, expected_decode)
-    assert got_decode[0, 1] != got_decode[1, 1]
 
 
 @pytest.mark.parametrize("mode", ["legacy", "paged"])
@@ -189,7 +137,7 @@ def test_prefill_no_context(mode: str, seq_len: int) -> None:
     kv_in_cpu, ape_cpu = _make_inputs(num_q, ctx.head_dim, seed=seq_len)
 
     pool = make_state_pool(ctx.num_pages, RATIO, ctx.head_dim)
-    out = run_compress_prefill(
+    out = _run_prefill(
         ctx,
         pool,
         kv_in_cpu.to(get_device()),
@@ -232,7 +180,7 @@ def test_prefill_then_decode(mode: str, prefix_len: int) -> None:
 
     # Prefill the prefix.
     seq_lens_cpu, extend_lens_cpu, _ = to_seq_extend([(prefix_len, prefix_len)])
-    run_compress_prefill(
+    _run_prefill(
         ctx,
         pool,
         kv_full_cpu[:prefix_len].to(get_device()),
@@ -249,9 +197,7 @@ def test_prefill_then_decode(mode: str, prefix_len: int) -> None:
             [cur_seq_len], dtype=torch.int64, device=get_device()
         )
         kv_step = kv_full_cpu[prefix_len + k : prefix_len + k + 1].to(get_device())
-        out = run_compress_decode(
-            ctx, pool, kv_step, ape_cpu.to(get_device()), seq_lens_gpu
-        )
+        out = _run_decode(ctx, pool, kv_step, ape_cpu.to(get_device()), seq_lens_gpu)
         if cur_seq_len % RATIO == 0:
             final_out = out
 
@@ -287,7 +233,7 @@ def test_prefill_then_extend(mode: str, prefix_len: int, extend_len: int) -> Non
 
     # First prefill: seq=prefix, ext=prefix.
     seq_lens_cpu, extend_lens_cpu, _ = to_seq_extend([(prefix_len, prefix_len)])
-    run_compress_prefill(
+    _run_prefill(
         ctx,
         pool,
         kv_full_cpu[:prefix_len].to(get_device()),
@@ -298,7 +244,7 @@ def test_prefill_then_extend(mode: str, prefix_len: int, extend_len: int) -> Non
 
     # Second prefill: seq=prefix+extend, ext=extend, prefix=prefix_len.
     seq_lens_cpu, extend_lens_cpu, num_q = to_seq_extend([(seq_len, extend_len)])
-    out = run_compress_prefill(
+    out = _run_prefill(
         ctx,
         pool,
         kv_full_cpu[prefix_len:].to(get_device()),
@@ -336,7 +282,7 @@ def test_paged_buffer_intermediate() -> None:
     kv_in_cpu, ape_cpu = _make_inputs(num_q, ctx.head_dim, seed=42)
 
     pool = make_state_pool(ctx.num_pages, RATIO, ctx.head_dim)
-    run_compress_prefill(
+    _run_prefill(
         ctx,
         pool,
         kv_in_cpu.to(get_device()),
@@ -382,7 +328,7 @@ def test_prefill_multibatch(mode: str) -> None:
     seq_lens_cpu, extend_lens_cpu, num_q = to_seq_extend(seq_extend)
     kv_in_cpu, ape_cpu = _make_inputs(num_q, ctx.head_dim, seed=99)
     pool = make_state_pool(ctx.num_pages, RATIO, ctx.head_dim)
-    out = run_compress_prefill(
+    out = _run_prefill(
         ctx,
         pool,
         kv_in_cpu.to(get_device()),

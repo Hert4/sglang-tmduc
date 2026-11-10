@@ -9,6 +9,7 @@ import zmq
 from msgspec.msgpack import Decoder
 
 from sglang.srt.disaggregation.kv_events import BlockStored, KVEventBatch
+from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 
 # This eval harness applies the chat_template, which is critical for qwen3.5
@@ -19,10 +20,9 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
-    terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=306, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=540, stage="extra-b", runner_config="4-gpu-h100")
 
 QWEN35_27B_MODEL = "Qwen/Qwen3.5-27B"
 ACC_THRESHOLDS = {QWEN35_27B_MODEL: {"gsm8k": 0.8}}
@@ -35,7 +35,6 @@ class TestQwen35WithHiCache(CustomTestCase):
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.storage_dir = tempfile.mkdtemp(prefix="qwen35-hicache-")
         env = {
-            "SGLANG_ENABLE_RANK_CONSENSUS_CHECKER": "1",
             "SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR": cls.storage_dir,
         }
         cls.process = popen_launch_server(
@@ -52,7 +51,7 @@ class TestQwen35WithHiCache(CustomTestCase):
                 "120000",
                 "--chunked-prefill-size",
                 "2048",
-                "--mamba-radix-cache-strategy",
+                "--mamba-scheduler-strategy",
                 "extra_buffer",
                 "--mamba-track-interval",
                 "128",
@@ -94,7 +93,7 @@ class TestQwen35WithHiCache(CustomTestCase):
 
     @classmethod
     def tearDownClass(cls):
-        terminate_and_kill_process_tree(cls.process)
+        kill_process_tree(cls.process.pid)
         shutil.rmtree(cls.storage_dir, ignore_errors=True)
 
     def _run_gsm8k(self):
@@ -110,7 +109,7 @@ class TestQwen35WithHiCache(CustomTestCase):
             top_p=0.95,
             top_k=20,
             base_url=self.base_url,
-            host="127.0.0.1",
+            host="http://127.0.0.1",
             port=int(self.base_url.split(":")[-1]),
         )
         return run_eval(args)

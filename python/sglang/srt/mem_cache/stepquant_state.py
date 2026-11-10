@@ -474,7 +474,7 @@ def per_slot_bytes(cache_params) -> int:
     rt = _runtime()
     from stepquant.kernels.format_pool import format_layout
     from stepquant.kernels.pool import packed_layout
-    from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_world_size
+    from sglang.srt.distributed import get_tensor_model_parallel_world_size
 
     heads, values, keys = cache_params.shape.temporal
     conv = sum(math.prod(s) for s in cache_params.shape.conv) * cache_params.dtype.conv.itemsize

@@ -18,12 +18,11 @@ import platform
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from sglang.srt.runtime_context import get_parallel
-from sglang.test.ci.ci_register import register_mlx_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_mlx_ci
 
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_mlx_ci(est_time=5, suite="stage-a-unit-test-mlx")
 
 _IS_APPLE_SILICON = platform.system() == "Darwin" and platform.machine() == "arm64"
@@ -97,9 +96,8 @@ class TestMetalCaptureProfilerMLX(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             trace_path = Path(tmp) / "test.gputrace"
-            with (
-                patch.object(mx.metal, "start_capture"),
-                patch.object(mx.metal, "stop_capture"),
+            with patch.object(mx.metal, "start_capture"), patch.object(
+                mx.metal, "stop_capture"
             ):
                 profiler, result = MetalCaptureProfiler.start_mlx(trace_path)
 
@@ -133,13 +131,56 @@ class TestMetalCaptureProfilerMLX(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             trace_path = Path(tmp) / "test.gputrace"
-            with (
-                patch.object(mx.metal, "start_capture"),
-                patch.object(mx.metal, "stop_capture") as mock_stop,
-            ):
+            with patch.object(mx.metal, "start_capture"), patch.object(
+                mx.metal, "stop_capture"
+            ) as mock_stop:
                 profiler, _ = MetalCaptureProfiler.start_mlx(trace_path)
                 profiler.stop()
                 mock_stop.assert_called_once()
+
+
+@unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
+class TestMetalCaptureProfilerMPS(unittest.TestCase):
+    """MPS path: start_mps wraps torch.mps.profiler.metal_capture."""
+
+    def test_start_mps_success(self):
+        import torch
+
+        from sglang.srt.hardware_backend.mlx.profiler import MetalCaptureProfiler
+
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__ = MagicMock(return_value=mock_ctx)
+        mock_ctx.__exit__ = MagicMock(return_value=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = Path(tmp) / "test.gputrace"
+            with patch.object(
+                torch.mps.profiler, "metal_capture", return_value=mock_ctx
+            ):
+                profiler, result = MetalCaptureProfiler.start_mps(trace_path)
+
+        self.assertTrue(result.success)
+        self.assertIsNotNone(profiler)
+        self.assertEqual(profiler.label, "MPS")
+        self.assertFalse(profiler.standalone)
+
+    def test_start_mps_runtime_error_returns_failure(self):
+        import torch
+
+        from sglang.srt.hardware_backend.mlx.profiler import MetalCaptureProfiler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = Path(tmp) / "test.gputrace"
+            with patch.object(
+                torch.mps.profiler,
+                "metal_capture",
+                side_effect=RuntimeError("MPS profiler unavailable"),
+            ):
+                profiler, result = MetalCaptureProfiler.start_mps(trace_path)
+
+        self.assertIsNone(profiler)
+        self.assertFalse(result.success)
+        self.assertIn("MTL_CAPTURE_ENABLED", result.message)
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
@@ -165,10 +206,14 @@ class TestSchedulerProfilerManagerMPS(unittest.TestCase):
             SchedulerProfilerManager,
         )
 
-        with get_parallel().override(
-            tp_group=SimpleNamespace(cpu_group=None), attn_dp_enabled=False
-        ):
-            mgr = SchedulerProfilerManager(get_forward_ct=lambda: 0)
+        class FakePS:
+            tp_rank = dp_rank = pp_rank = moe_ep_rank = 0
+            dp_size = pp_size = moe_ep_size = 1
+            gpu_id = 0
+
+        mgr = SchedulerProfilerManager(
+            ps=FakePS(), dp_tp_cpu_group=None, get_forward_ct=lambda: 0
+        )
         mgr._init_profile(output_dir, None, None, None, None, None, False, "test")
         return mgr
 
@@ -216,15 +261,9 @@ class TestSchedulerProfilerManagerMPS(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             mgr = self._make_manager(tmp)
             capture_ctx = MagicMock()
-            with (
-                mock_patch.object(
-                    torch.mps.profiler, "metal_capture", return_value=capture_ctx
-                ),
-                mock_patch("torch.distributed.barrier"),
-                get_parallel().override(
-                    tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1
-                ),
-            ):
+            with mock_patch.object(
+                torch.mps.profiler, "metal_capture", return_value=capture_ctx
+            ), mock_patch("torch.distributed.barrier"):
                 result = mgr._start_profile()
                 self.assertTrue(result.success, result.message)
                 self.assertTrue(mgr.profile_in_progress)

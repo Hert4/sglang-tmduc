@@ -26,9 +26,9 @@ then figures out which specific group(s) it belongs to.
 
 Our tests:
 1. Mock the distributed backend (no real GPUs needed)
-2. Mock GroupCoordinator construction to capture the effective group configuration
+2. Mock init_model_parallel_group to capture the group_ranks parameter
 3. Call the real initialize_model_parallel()
-4. Verify the resulting group structure and policies
+4. Verify group_ranks contains the expected complete group structure
 
 We only need to simulate rank 0 because we're testing the group creation logic,
 not the per-rank group membership logic.
@@ -37,142 +37,19 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
-from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 import pytest
-import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import publish_build_topology
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 # Import the actual parallel_state module
 parallel_state = pytest.importorskip("sglang.srt.distributed.parallel_state")
 
 
-@pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("inplace_allreduce", [False, True])
-@pytest.mark.parametrize("alias_output", [False, True])
-def test_deterministic_reduce_scatter_preserves_input_and_selects_rank_shard(
-    monkeypatch, rank, inplace_allreduce, alias_output
-):
-    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "1")
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.rank_in_group = rank
-    coordinator.world_size = 4
-    # Flattened input is a valid reduce-scatter layout too.
-    input_ = torch.arange(24, dtype=torch.float32)
-    original = input_.clone()
-    output = input_.view(4, 2, 3)[rank] if alias_output else torch.empty((2, 3))
-    reduced = original + 100
-
-    def all_reduce(tensor):
-        assert tensor.data_ptr() != input_.data_ptr()
-        torch.testing.assert_close(tensor, original)
-        if inplace_allreduce:
-            tensor.copy_(reduced)
-            return tensor
-        return reduced
-
-    coordinator.all_reduce = Mock(side_effect=all_reduce)
-    coordinator._reduce_scatter_tensor = Mock(side_effect=AssertionError)
-    coordinator.reduce_scatter_tensor(output, input_)
-    torch.testing.assert_close(output, reduced.view(4, 2, 3)[rank])
-    if alias_output:
-        original.view(4, 2, 3)[rank].copy_(output)
-    torch.testing.assert_close(input_, original)
-    coordinator.all_reduce.assert_called_once()
-
-
-@pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("sizes", [None, [1, 3, 2, 0]])
-def test_deterministic_reduce_scatterv_selects_rank_shard(monkeypatch, rank, sizes):
-    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "1")
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.rank_in_group = rank
-    coordinator.world_size = 4
-    rows = 8 if sizes is None else sum(sizes)
-    input_ = torch.arange(rows * 3, dtype=torch.float32).view(rows, 3)
-    original = input_.clone()
-    reduced = original + 100
-
-    def all_reduce(tensor):
-        assert tensor.data_ptr() != input_.data_ptr()
-        torch.testing.assert_close(tensor, original)
-        return reduced
-
-    coordinator.all_reduce = Mock(side_effect=all_reduce)
-    # pynccl must not be touched on the deterministic path.
-    coordinator.pynccl_comm = None
-    output = coordinator.reduce_scatterv(input_, sizes=sizes)
-
-    offset = (rows // 4) * rank if sizes is None else sum(sizes[:rank])
-    chunk = rows // 4 if sizes is None else sizes[rank]
-    torch.testing.assert_close(output, reduced.narrow(0, offset, chunk))
-    torch.testing.assert_close(input_, original)
-    coordinator.all_reduce.assert_called_once()
-
-
-def test_nondeterministic_reduce_scatter_keeps_native_path(monkeypatch):
-    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "0")
-    monkeypatch.setattr(parallel_state, "_is_cpu", True)
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator._reduce_scatter_tensor = Mock()
-    coordinator.all_reduce = Mock(side_effect=AssertionError)
-    input_ = torch.arange(8, dtype=torch.float32)
-    output = torch.empty(2)
-    coordinator.reduce_scatter_tensor(output, input_)
-    coordinator._reduce_scatter_tensor.assert_called_once_with(output, input_)
-
-
-def test_custom_allreduce_precedes_symmetric_memory_pynccl():
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.world_size = 2
-    coordinator.unique_name = "test"
-    coordinator.hpu_communicator = None
-    coordinator.xpu_communicator = None
-    coordinator.qr_comm = None
-    coordinator.pymscclpp_comm = None
-    coordinator.torch_symm_mem_comm = None
-    coordinator._fi_workspace_hint = None
-    coordinator.ca_comm = Mock(disabled=False)
-    coordinator.ca_comm.should_custom_ar.return_value = True
-    coordinator.pynccl_comm = Mock()
-    coordinator.pynccl_comm.change_state.return_value = nullcontext()
-    coordinator.is_symmetric_memory_enabled = Mock(return_value=True)
-    coordinator.debug_check_symmetric_mempool = Mock()
-    input_ = Mock(is_cpu=False)
-    custom_output = object()
-
-    with (
-        patch.object(parallel_state.torch.compiler, "is_compiling", return_value=False),
-        patch.object(
-            parallel_state, "outplace_all_reduce", return_value=custom_output
-        ) as outplace_all_reduce,
-    ):
-        output = coordinator.all_reduce(input_)
-
-    assert output is custom_output
-    outplace_all_reduce.assert_called_once_with(
-        input_,
-        group_name="test",
-        outplace_all_reduce_method="ca",
-    )
-    coordinator.pynccl_comm.all_reduce.assert_not_called()
-
-
-@pytest.mark.parametrize("custom_allreduce_enabled", [False, True])
-def test_parallel_group_construction_tp8_attn_cp2(custom_allreduce_enabled):
+def test_parallel_group_construction_tp8_attn_cp2():
     """
     Test parallel group construction for 8 GPU configuration with:
     - tensor_model_parallel_size = 8
@@ -187,8 +64,8 @@ def test_parallel_group_construction_tp8_attn_cp2(custom_allreduce_enabled):
     This test calls the ACTUAL initialize_model_parallel() and verifies the groups.
 
     Note: We simulate only rank 0 here, but initialize_model_parallel() creates
-    ALL groups for ALL ranks in a single call. We capture GroupCoordinator
-    construction and verify the complete group structure and effective policy.
+    ALL groups for ALL ranks in a single call. We capture these groups via mocking
+    and verify the complete group structure.
     """
     world_size = 8
 
@@ -201,38 +78,33 @@ def test_parallel_group_construction_tp8_attn_cp2(custom_allreduce_enabled):
         patch.object(parallel_state, "_ATTN_CP", None),
         patch.object(parallel_state, "_ATTN_TP", None),
         patch.object(parallel_state, "_PP", None),
-        patch.object(
-            parallel_state,
-            "_ENABLE_CUSTOM_ALL_REDUCE",
-            custom_allreduce_enabled,
-        ),
         patch("torch.distributed.is_initialized", return_value=True),
         patch("torch.distributed.get_world_size", return_value=world_size),
         patch("torch.distributed.get_rank", return_value=0),
         patch("torch.distributed.get_backend", return_value="nccl"),
     ):
-        # Capture the effective configuration after init_model_parallel_group
-        # has resolved inherited policies.
+
+        # Mock init_model_parallel_group to capture the groups being created
         created_groups = {}
 
-        def mock_group_coordinator(
-            *, group_ranks, group_name, use_custom_allreduce, **kwargs
-        ):
+        def mock_init_model_parallel_group(group_ranks, local_rank, backend, **kwargs):
+            group_name = kwargs.get("group_name", "unknown")
             created_groups[group_name] = group_ranks
 
+            # Create a mock group object
             mock_group = Mock()
             mock_group.device_group = Mock()
-            mock_group.use_custom_allreduce = use_custom_allreduce
             return mock_group
 
         with (
             patch.object(
                 parallel_state,
-                "GroupCoordinator",
-                side_effect=mock_group_coordinator,
+                "init_model_parallel_group",
+                side_effect=mock_init_model_parallel_group,
             ),
             patch.object(parallel_state, "get_world_group") as mock_world_group,
         ):
+
             # Mock world group
             mock_world = Mock()
             mock_world.device_group = Mock()
@@ -240,8 +112,11 @@ def test_parallel_group_construction_tp8_attn_cp2(custom_allreduce_enabled):
             mock_world_group.return_value = mock_world
 
             # Call the actual function
-            publish_build_topology(tp_size=8, pp_size=1, attn_cp_size=2)
-            parallel_state.initialize_model_parallel()
+            parallel_state.initialize_model_parallel(
+                tensor_model_parallel_size=8,
+                pipeline_model_parallel_size=1,
+                attention_context_model_parallel_size=2,
+            )
 
             # Verify TP groups
             tp_groups = created_groups.get("tp", [])
@@ -259,25 +134,18 @@ def test_parallel_group_construction_tp8_attn_cp2(custom_allreduce_enabled):
 
             # Verify ATTN_CP groups
             attn_cp_groups = created_groups.get("attn_cp", [])
-            assert len(attn_cp_groups) == 4, (
-                f"Expected 4 ATTN_CP groups, got {len(attn_cp_groups)}"
-            )
+            assert (
+                len(attn_cp_groups) == 4
+            ), f"Expected 4 ATTN_CP groups, got {len(attn_cp_groups)}"
             expected_attn_cp = [
                 [0, 4],
                 [1, 5],
                 [2, 6],
                 [3, 7],
             ]
-            assert attn_cp_groups == expected_attn_cp, (
-                f"Wrong ATTN_CP groups: {attn_cp_groups}"
-            )
-
-            # Derived attention-TP groups inherit the effective global policy;
-            # the communicator performs the final per-group capability check.
             assert (
-                parallel_state.get_attn_tp_group().use_custom_allreduce
-                is custom_allreduce_enabled
-            )
+                attn_cp_groups == expected_attn_cp
+            ), f"Wrong ATTN_CP groups: {attn_cp_groups}"
 
             print("TP=8, Attn CP=2 group construction verified")
 
@@ -315,6 +183,7 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
         patch("torch.distributed.get_rank", return_value=0),
         patch("torch.distributed.get_backend", return_value="nccl"),
     ):
+
         # Mock init_model_parallel_group to capture the groups being created
         created_groups = {}
 
@@ -335,6 +204,7 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
             ),
             patch.object(parallel_state, "get_world_group") as mock_world_group,
         ):
+
             # Mock world group
             mock_world = Mock()
             mock_world.device_group = Mock()
@@ -342,8 +212,12 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
             mock_world_group.return_value = mock_world
 
             # Call the actual function
-            publish_build_topology(tp_size=8, ep_size=4, pp_size=1, moe_dp_size=2)
-            parallel_state.initialize_model_parallel()
+            parallel_state.initialize_model_parallel(
+                tensor_model_parallel_size=8,
+                expert_model_parallel_size=4,
+                pipeline_model_parallel_size=1,
+                moe_data_model_parallel_size=2,
+            )
 
             # Verify TP groups
             tp_groups = created_groups.get("tp", [])
@@ -361,31 +235,31 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
 
             # Verify MOE_EP groups
             moe_ep_groups = created_groups.get("moe_ep", [])
-            assert len(moe_ep_groups) == 2, (
-                f"Expected 2 MOE_EP groups, got {len(moe_ep_groups)}"
-            )
+            assert (
+                len(moe_ep_groups) == 2
+            ), f"Expected 2 MOE_EP groups, got {len(moe_ep_groups)}"
             expected_moe_ep = [
                 [0, 1, 2, 3],
                 [4, 5, 6, 7],
             ]
-            assert moe_ep_groups == expected_moe_ep, (
-                f"Wrong MOE_EP groups: {moe_ep_groups}"
-            )
+            assert (
+                moe_ep_groups == expected_moe_ep
+            ), f"Wrong MOE_EP groups: {moe_ep_groups}"
 
             # Verify MOE_DP groups
             moe_dp_groups = created_groups.get("moe_dp", [])
-            assert len(moe_dp_groups) == 4, (
-                f"Expected 4 MOE_DP groups, got {len(moe_dp_groups)}"
-            )
+            assert (
+                len(moe_dp_groups) == 4
+            ), f"Expected 4 MOE_DP groups, got {len(moe_dp_groups)}"
             expected_moe_dp = [
                 [0, 4],
                 [1, 5],
                 [2, 6],
                 [3, 7],
             ]
-            assert moe_dp_groups == expected_moe_dp, (
-                f"Wrong MOE_DP groups: {moe_dp_groups}"
-            )
+            assert (
+                moe_dp_groups == expected_moe_dp
+            ), f"Wrong MOE_DP groups: {moe_dp_groups}"
 
             print("TP=8, MoE EP=4, MoE CP=2 group construction verified")
 
@@ -424,11 +298,12 @@ def _read_group_descs(group_name):
             local_rank=0,
             torch_distributed_backend="gloo",
             use_pynccl=False,
-            use_mscclpp=False,
+            use_pymscclpp=False,
             use_custom_allreduce=False,
             use_torch_symm_mem_all_reduce=False,
             use_hpu_communicator=False,
             use_xpu_communicator=False,
+            use_npu_communicator=False,
             use_message_queue_broadcaster=False,
             group_name=group_name,
         )
@@ -465,8 +340,7 @@ if __name__ == "__main__":
     import sys
 
     try:
-        test_parallel_group_construction_tp8_attn_cp2(False)
-        test_parallel_group_construction_tp8_attn_cp2(True)
+        test_parallel_group_construction_tp8_attn_cp2()
         test_parallel_group_construction_tp8_moe_ep4_cp2()
         test_group_desc_propagated_via_real_new_group("tp")
         test_group_desc_propagated_via_real_new_group("pp")

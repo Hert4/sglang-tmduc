@@ -50,7 +50,7 @@ import { PopularModels } from "/src/snippets/_popular_models.jsx";
 
 <Card title="Extensive Hardware Support" icon="microchip">
   Native support across <a href="./docs/hardware-platforms/overview">Hardware Platforms</a>
-  including NVIDIA, AMD, Intel Xeon, Google TPU, Ascend NPU, and Moore Threads MUSA accelerators.
+  including NVIDIA, AMD, Intel Xeon, Google TPU, and Ascend NPU accelerators.
 </Card>
 
   <Card title="Community & Training" icon="users">
@@ -68,16 +68,14 @@ SGLang is an inference framework meant for production level serving.
 It is designed to deliver low-latency and high-throughput inference across a wide range of setups, from a single GPU to large distributed clusters.
 
 <CardGroup cols={2}>
-<Card title="Quickstart" icon="zap" href="./docs/get-started/quickstart">
-  Start a model server and send a request to verify it is running.
+<Card title="Install SGLang" icon="angles-down" href="./docs/get-started/install">
+  Install SGLang with pip, from source, or via Docker on your preferred hardware platform.
 </Card>
 
-<Card title="Examples" icon="code" href="/docs/get-started/examples">
-  Stream replies, request tool calls, and process multiple prompts from Python.
+<Card title="Quickstart" icon="zap" href="./docs/get-started/quickstart">
+  Launch your first model server and send requests in minutes with OpenAI-compatible APIs.
 </Card>
 </CardGroup>
-
-For environment setup and other installation methods, see the [Installation guide](/docs/get-started/install).
 
 ## News and latest blogs
 
@@ -92,7 +90,7 @@ For environment setup and other installation methods, see the [Installation guid
     }}
   >
     <a
-      href="https://lmsys.org/blog/2026-10-15-nvidia-nemotron-3-5-super-vl/"
+      href="https://lmsys.org/blog/2026-08-12-qwen3-8-day0-support/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
@@ -113,8 +111,8 @@ For environment setup and other installation methods, see the [Installation guid
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/nemotron-3-5-super-vl/image1.png"
-          alt="SGLang Adds Day-0 Support for NVIDIA Nemotron 3.5 Super VL"
+          src="https://lmsys.org/images/blog/qwen3-8-day0-support/cover-qwen3-8.png"
+          alt="SGLang and Miles Add Day-0 Support for Qwen3.8"
           style={{
             width: "100%",
             height: "100%",
@@ -133,7 +131,7 @@ For environment setup and other installation methods, see the [Installation guid
             fontSize: "0.98rem",
           }}
         >
-          {"SGLang Adds Day-0 Support for NVIDIA Nemotron 3.5 Super VL"}
+          {"SGLang and Miles Add Day-0 Support for Qwen3.8"}
         </p>
         <p
           style={{
@@ -142,12 +140,12 @@ For environment setup and other installation methods, see the [Installation guid
             opacity: 0.75,
           }}
         >
-          {"October 15, 2026"}
+          {"Aug 12, 2026"}
         </p>
       </div>
     </a>
     <a
-      href="https://lmsys.org/blog/2026-10-15-meta-muse-spark-open/"
+      href="https://lmsys.org/blog/2026-08-11-unified-radix-cache/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
@@ -168,8 +166,8 @@ For environment setup and other installation methods, see the [Installation guid
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/meta-muse-spark-open/muse-spark-architecture.svg"
-          alt="SGLang and Miles Add Day-0 Support for Muse Spark Open"
+          src="https://lmsys.org/images/blog/unified-radix-cache/image1.svg"
+          alt="Unified Radix Cache: One Tree for Hybrid Model Prefix Caching"
           style={{
             width: "100%",
             height: "100%",
@@ -188,7 +186,7 @@ For environment setup and other installation methods, see the [Installation guid
             fontSize: "0.98rem",
           }}
         >
-          {"SGLang and Miles Add Day-0 Support for Muse Spark Open"}
+          {"Unified Radix Cache: One Tree for Hybrid Model Prefix Caching"}
         </p>
         <p
           style={{
@@ -197,12 +195,12 @@ For environment setup and other installation methods, see the [Installation guid
             opacity: 0.75,
           }}
         >
-          {"October 15, 2026"}
+          {"August 11, 2026"}
         </p>
       </div>
     </a>
     <a
-      href="https://lmsys.org/blog/2026-10-09-vera-rubin/"
+      href="https://lmsys.org/blog/2026-08-11-nemotron-3-5-lightning/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
@@ -223,8 +221,8 @@ For environment setup and other installation methods, see the [Installation guid
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/vera-rubin/mla-pipeline.png"
-          alt="SGLang and Miles on NVIDIA Vera Rubin"
+          src="https://lmsys.org/images/blog/nemotron-3-5-lightning/pinchbench-accuracy-vs-time.png"
+          alt="SGLang Adds Day-0 Support for NVIDIA Nemotron 3.5 Lightning"
           style={{
             width: "100%",
             height: "100%",
@@ -243,7 +241,7 @@ For environment setup and other installation methods, see the [Installation guid
             fontSize: "0.98rem",
           }}
         >
-          {"SGLang and Miles on NVIDIA Vera Rubin"}
+          {"SGLang Adds Day-0 Support for NVIDIA Nemotron 3.5 Lightning"}
         </p>
         <p
           style={{
@@ -252,12 +250,12 @@ For environment setup and other installation methods, see the [Installation guid
             opacity: 0.75,
           }}
         >
-          {"October 9, 2026"}
+          {"August 11, 2026"}
         </p>
       </div>
     </a>
     <a
-      href="https://lmsys.org/blog/2026-09-25-sglang-decision-models/"
+      href="https://lmsys.org/blog/2026-08-10-meta-muse-glimmer/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
@@ -278,8 +276,8 @@ For environment setup and other installation methods, see the [Installation guid
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/sglang-decision-models/title-card.png"
-          alt="Scaling JEV-like Decision Models with SGLang"
+          src="https://lmsys.org/images/blog/2026-08-10-meta-muse-glimmer/cover-muse-glimmer.png"
+          alt="SGLang Adds Day-0 Support for Muse Glimmer, a Multimodal Model Built for Local Agentic Workflows"
           style={{
             width: "100%",
             height: "100%",
@@ -298,7 +296,7 @@ For environment setup and other installation methods, see the [Installation guid
             fontSize: "0.98rem",
           }}
         >
-          {"Scaling JEV-like Decision Models with SGLang"}
+          {"SGLang Adds Day-0 Support for Muse Glimmer, a Multimodal Model Built for Local Agentic Workflows"}
         </p>
         <p
           style={{
@@ -307,12 +305,12 @@ For environment setup and other installation methods, see the [Installation guid
             opacity: 0.75,
           }}
         >
-          {"September 25, 2026"}
+          {"August 10, 2026"}
         </p>
       </div>
     </a>
     <a
-      href="https://lmsys.org/blog/2026-09-16-nvfp4-kv-cache/"
+      href="https://lmsys.org/blog/2026-08-07-hpc-ops-sglang/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
@@ -333,8 +331,8 @@ For environment setup and other installation methods, see the [Installation guid
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/nvfp4-kv-cache/kv-cache-layout.svg"
-          alt="Accelerating Long-Context and Agentic Inference with NVFP4 KV Cache"
+          src="https://lmsys.org/images/blog/hpc-ops-sglang/hpc-ops-sglang-cover.webp"
+          alt="HPC-Ops \u00d7 SGLang: High-Performance Attention, Router GEMM, and MoE Kernels from Tencent Hunyuan"
           style={{
             width: "100%",
             height: "100%",
@@ -353,7 +351,7 @@ For environment setup and other installation methods, see the [Installation guid
             fontSize: "0.98rem",
           }}
         >
-          {"Accelerating Long-Context and Agentic Inference with NVFP4 KV Cache"}
+          {"HPC-Ops \u00d7 SGLang: High-Performance Attention, Router GEMM, and MoE Kernels from Tencent Hunyuan"}
         </p>
         <p
           style={{
@@ -362,12 +360,12 @@ For environment setup and other installation methods, see the [Installation guid
             opacity: 0.75,
           }}
         >
-          {"September 16, 2026"}
+          {"August 7, 2026"}
         </p>
       </div>
     </a>
     <a
-      href="https://lmsys.org/blog/2026-09-10-deepseek-v41/"
+      href="https://lmsys.org/blog/2026-08-05-glmImage-optimization/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
@@ -388,8 +386,8 @@ For environment setup and other installation methods, see the [Installation guid
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/deepseek-v41/preview.png"
-          alt="SGLang and Miles Add Day-0 Support for DeepSeek-V4.1"
+          src="https://lmsys.org/images/blog/2026-08-05-glmImage-optimization/05-fanout.png"
+          alt="Full-Stack Performance Optimization of AR+DiT in SGL-Diffusion"
           style={{
             width: "100%",
             height: "100%",
@@ -408,7 +406,7 @@ For environment setup and other installation methods, see the [Installation guid
             fontSize: "0.98rem",
           }}
         >
-          {"SGLang and Miles Add Day-0 Support for DeepSeek-V4.1"}
+          {"Full-Stack Performance Optimization of AR+DiT in SGL-Diffusion"}
         </p>
         <p
           style={{
@@ -417,7 +415,7 @@ For environment setup and other installation methods, see the [Installation guid
             opacity: 0.75,
           }}
         >
-          {"September 10, 2026"}
+          {"August 05, 2026"}
         </p>
       </div>
     </a>
@@ -427,10 +425,80 @@ For environment setup and other installation methods, see the [Installation guid
 
 ---
 
-## Community and resources
+## Learn more and join the community
 
-- [Slack](https://slack.sglang.io/): Technical questions and development discussions.
-- Events: [Meetups, workshops, and office hours](https://www.sglang.io/events) | [Developer meetings](https://meet.sglang.io/).
-- Updates: [X](https://x.com/lmsysorg) | [LinkedIn](https://www.linkedin.com/company/sgl-project/) | [LMSYS Blog](https://lmsys.org/blog/).
-- Contribute: [Contributor guide](/docs/developer_guide/contribution_guide) | [Roadmap](https://roadmap.sglang.io/).
-- [Release notes](https://github.com/sgl-project/sglang/releases): Changes in each release.
+<div className="not-prose">
+  <div
+    style={{
+      padding: "0.9rem 0",
+      borderTop: "1px solid rgba(128, 128, 128, 0.24)",
+      borderBottom: "1px solid rgba(128, 128, 128, 0.24)",
+    }}
+  >
+    <p
+      style={{
+        margin: "0 0 0.35rem",
+        fontSize: "0.82rem",
+        fontWeight: 700,
+        letterSpacing: "0.08em",
+        textTransform: "uppercase",
+        opacity: 0.72,
+      }}
+    >
+      Stay connected
+    </p>
+    <div
+      style={{
+        display: "grid",
+        gap: "0.55rem",
+        fontSize: "0.97rem",
+        lineHeight: 1.7,
+      }}
+    >
+      <div>
+        <span style={{ display: "inline-flex", alignItems: "center", verticalAlign: "-0.125em" }}>
+          <Icon icon="map" size={14} />
+        </span>{" "}
+        <a href="https://roadmap.sglang.io">Development roadmap</a>
+        <span style={{ opacity: 0.62 }}> to follow current priorities and upcoming work.</span>
+      </div>
+      <div>
+        <span style={{ display: "inline-flex", alignItems: "center", verticalAlign: "-0.125em" }}>
+          <Icon icon="calendar-days" size={14} />
+        </span>{" "}
+        <a href="https://meet.sglang.io">Weekly public development meeting</a>
+        <span style={{ opacity: 0.62 }}> to hear updates and join open discussions.</span>
+      </div>
+      <div>
+        <span style={{ display: "inline-flex", alignItems: "center", verticalAlign: "-0.125em" }}>
+          <Icon icon="slack" size={14} />
+        </span>{" "}
+        <a href="https://slack.sglang.io/">Slack</a>
+        <span style={{ opacity: 0.62 }}> for questions, feedback, and community support.</span>
+      </div>
+      <div>
+        <a href="https://x.com/lmsysorg">X Twitter</a>
+        <span style={{ opacity: 0.62 }}> and </span>
+        <span style={{ display: "inline-flex", alignItems: "center", verticalAlign: "-0.125em" }}>
+          <Icon icon="linkedin" size={14} />
+        </span>{" "}
+        <a href="https://www.linkedin.com/company/sgl-project/">LinkedIn</a>
+        <span style={{ opacity: 0.62 }}> for project updates.</span>
+      </div>
+      <div>
+        <span style={{ display: "inline-flex", alignItems: "center", verticalAlign: "-0.125em" }}>
+          <Icon icon="newspaper" size={14} />
+        </span>{" "}
+        <a href="https://lmsys.org/blog/">LMSYS blog</a>
+        <span style={{ opacity: 0.62 }}> for release notes, benchmarks, and technical deep dives.</span>
+      </div>
+      <div>
+        <span style={{ display: "inline-flex", alignItems: "center", verticalAlign: "-0.125em" }}>
+          <Icon icon="book-open" size={14} />
+        </span>{" "}
+        <a href="https://github.com/sgl-project/sgl-learning-materials">Learning materials</a>
+        <span style={{ opacity: 0.62 }}> for blogs, slides, and videos.</span>
+      </div>
+    </div>
+  </div>
+</div>

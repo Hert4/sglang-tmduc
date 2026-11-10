@@ -7,9 +7,10 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import GLM_4_7_FLASH_MODE
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(
-    est_time=6500,
-    suite="full-acc-2-npu-a3",
+    est_time=3600,
+    suite="",
     nightly=True,
+    disabled="accuracy testcase",
 )
 
 ENVS = {
@@ -40,7 +41,7 @@ OTHER_ARGS = [
     "--trust-remote-code",
     "--mem-fraction-static",
     0.75,
-    "--cuda-graph-bs-decode",
+    "--cuda-graph-bs",
     1,
     2,
     4,
@@ -57,6 +58,7 @@ OTHER_ARGS = [
 
 
 class TestNPUGLM_4_7_FLASH_1P_AIME25(TestNpuAccuracyTestCaseBase):
+
     model = GLM_4_7_FLASH_MODEL_PATH
     envs = ENVS
     other_args = OTHER_ARGS

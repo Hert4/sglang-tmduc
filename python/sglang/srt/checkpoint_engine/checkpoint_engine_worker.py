@@ -22,9 +22,6 @@ from typing import Callable, Dict, Optional
 import torch
 import zmq
 
-from sglang.srt.platforms import current_platform
-from sglang.srt.utils import get_device, get_device_module, is_npu
-
 try:
     from checkpoint_engine.worker import update_weights_from_ipc
 except ImportError:
@@ -103,25 +100,17 @@ class SGLangCheckpointEngineWorkerExtensionImpl(SGLangCheckpointEngineWorkerExte
         self.model_runner = model_runner
 
     def get_device_uuid(self) -> str:
-        """Physical GPU id, matching checkpoint-engine's ParameterServer key.
-
-        Must equal ps.py::_get_physical_gpu_id for the ZMQ handshake to resolve:
-        NPU uses an ``NPU-<uuid>`` key, every other accelerator ``GPU-<uuid>``.
-        NPU keeps its own branch because its key is derived from npu-smi rather
-        than device properties, and no NPU platform implements get_device_uuid."""
-        if is_npu():
-            from checkpoint_engine.device_utils import npu_generate_uuid
-
-            return f"NPU-{npu_generate_uuid()}"
-        device_id = get_device_module().current_device()
+        """Get the UUID of current device."""
+        # Get device UUID for current device
+        device_id = torch.cuda.current_device()
         try:
-            return f"GPU-{current_platform.get_device_uuid(device_id)}"
+            return f"GPU-{torch.cuda.get_device_properties(device_id).uuid!s}"
         except AssertionError as e:
             raise ValueError(f"Failed to get GPU UUID for device {device_id}") from e
 
     def get_device_id(self) -> int:
         """Get the device ID."""
-        return get_device_module().current_device()
+        return torch.cuda.current_device()
 
     def get_model_loader(self) -> Callable:
         """Get the model weight loader function."""
@@ -141,7 +130,7 @@ class SGLangCheckpointEngineWorkerExtensionImpl(SGLangCheckpointEngineWorkerExte
                     if quant_method is not None:
                         # Move parameters to device if needed for quantization processing
                         target_device = torch.device(
-                            get_device(), get_device_module().current_device()
+                            "cuda", torch.cuda.current_device()
                         )
                         with device_loading_context(module, target_device):
                             quant_method.process_weights_after_loading(module)

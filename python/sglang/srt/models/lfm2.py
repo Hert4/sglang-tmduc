@@ -22,6 +22,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update as causal_conv1d_update_triton,
 )
 from sglang.srt.configs.lfm2 import Lfm2Config
+from sglang.srt.distributed import get_pp_group
 from sglang.srt.layers.attention.mamba.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -304,15 +305,11 @@ class Lfm2ShortConv(nn.Module):
         self.conv_weight = nn.Parameter(
             torch.empty(self.hidden_size_per_partition, self.conv_kernel)
         )
-        set_weight_attrs(
-            self.conv_weight,
-            {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
-        )
+        set_weight_attrs(self.conv_weight, {"weight_loader": sharded_weight_loader(0)})
         if self.use_bias:
             self.conv_bias = nn.Parameter(torch.empty(self.hidden_size_per_partition))
             set_weight_attrs(
-                self.conv_bias,
-                {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
+                self.conv_bias, {"weight_loader": sharded_weight_loader(0)}
             )
         else:
             self.register_parameter("conv_bias", None)
@@ -691,7 +688,7 @@ class Lfm2ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self.pp_group = get_parallel().pp_group
+        self.pp_group = get_pp_group()
         assert self.pp_group.is_first_rank and self.pp_group.is_last_rank
 
         self.quant_config = quant_config

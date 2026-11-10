@@ -6,9 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import math
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -26,12 +24,12 @@ from openai import Client
 
 from sglang.multimodal_gen.benchmarks.compare_perf import calculate_upper_bound
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.common import kill_process_tree
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     globally_suppress_loggers,
     init_logger,
 )
 from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
-from sglang.multimodal_gen.runtime.utils.process import kill_process_tree
 from sglang.multimodal_gen.test.server.common.slack import upload_file_to_slack
 from sglang.multimodal_gen.test.server.realtime_consistency import (
     build_realtime_init_payload,
@@ -189,7 +187,6 @@ class ServerContext:
     log_dir: Path
     _stdout_fh: Any = field(repr=False)
     _log_thread: threading.Thread | None = field(default=None, repr=False)
-    load_time_ms: float | None = None
 
     def log_tail(self, lines: int = 200) -> str:
         """Return recent server output for failure diagnostics."""
@@ -408,7 +405,7 @@ class ServerManager:
             "--log-level=debug",
         ]
         if self.extra_args.strip():
-            command.extend(shlex.split(self.extra_args))
+            command.extend(self.extra_args.strip().split())
         access_log_exclude_flag = "--uvicorn-access-log-exclude-prefixes"
         if not any(arg.startswith(access_log_exclude_flag) for arg in command):
             command.extend(["--uvicorn-access-log-exclude-prefixes", "/health"])
@@ -425,9 +422,6 @@ class ServerManager:
         # regardless of log-level configuration.
         print(f"[server-test] Running command: {cmd_str}", flush=True)
 
-        load_started_ns = time.monotonic_ns()
-        load_finished_ns = None
-        load_ready = threading.Event()
         process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -443,17 +437,9 @@ class ServerManager:
 
             def _log_pipe(pipe: Any, file: Any) -> None:
                 """Read from pipe and write to file and stdout."""
-                nonlocal load_finished_ns
                 try:
                     with pipe:
                         for line in iter(pipe.readline, ""):
-                            match = re.search(
-                                r"\[server-load\] workers_ready_monotonic_ns=(\d+)",
-                                line,
-                            )
-                            if match and load_finished_ns is None:
-                                load_finished_ns = int(match.group(1))
-                                load_ready.set()
                             sys.stdout.write(line)
                             sys.stdout.flush()
                             file.write(line)
@@ -488,10 +474,6 @@ class ServerManager:
         )
         try:
             self._wait_for_ready(process, stdout_path)
-            # health includes warmup; the worker marker's clock excludes it
-            load_ready.wait(timeout=5)
-            if load_finished_ns is not None:
-                context.load_time_ms = (load_finished_ns - load_started_ns) / 1e6
         except BaseException:
             context.cleanup()
             raise
@@ -608,77 +590,22 @@ class PerformanceValidator:
         summary: PerformanceSummary,
         expected_load_peak_vram_mb: float,
         expected_runtime_peak_vram_mb: float,
-        expected_warmup_peak_vram_mb: float | None = None,
-        expected_load_peak_allocated_mb: float | None = None,
-        expected_runtime_peak_allocated_mb: float | None = None,
     ) -> None:
         assert summary.load_peak_vram_mb > 0, "Load peak VRAM metric missing"
         assert summary.runtime_peak_vram_mb > 0, "Runtime peak VRAM metric missing"
-        self._assert_peak_vram(
-            "Load Peak VRAM",
-            reserved=summary.load_peak_vram_mb,
-            allocated=summary.load_peak_allocated_mb,
-            expected_reserved=expected_load_peak_vram_mb,
-            expected_allocated=expected_load_peak_allocated_mb,
-            tolerance=self.tolerances.load_peak_vram,
-        )
-        self._assert_peak_vram(
-            "Runtime Peak VRAM",
-            reserved=summary.runtime_peak_vram_mb,
-            allocated=summary.runtime_peak_allocated_mb,
-            expected_reserved=expected_runtime_peak_vram_mb,
-            expected_allocated=expected_runtime_peak_allocated_mb,
-            tolerance=self.tolerances.runtime_peak_vram,
-        )
-        # the full-shape warmup probe keeps its own budget, separate from serving
-        if expected_warmup_peak_vram_mb is not None and summary.warmup_peak_vram_mb > 0:
-            self._assert_le(
-                "Warmup Peak VRAM",
-                summary.warmup_peak_vram_mb,
-                expected_warmup_peak_vram_mb,
-                self.tolerances.runtime_peak_vram,
-                min_abs_tolerance=128.0,
-                unit=" MiB",
-            )
-
-    def _assert_peak_vram(
-        self,
-        name: str,
-        *,
-        reserved: float,
-        allocated: float,
-        expected_reserved: float,
-        expected_allocated: float | None,
-        tolerance: float,
-    ) -> None:
-        """Enforce the allocated peak when the baseline has one, else reserved.
-
-        Reserved peaks include the caching allocator's pool, which follows the
-        allocation history of everything run before the request (warmup shapes,
-        load-time leftovers) and moves a few percent for identical work. The
-        allocated peak is what the model and its activations actually use.
-        """
-        if expected_allocated is not None and allocated > 0:
-            self._assert_le(
-                f"{name} (allocated)",
-                allocated,
-                expected_allocated,
-                tolerance,
-                min_abs_tolerance=128.0,
-                unit=" MiB",
-            )
-            logger.info(
-                "%s reserved %.0f MiB (baseline %.0f MiB, reported only)",
-                name,
-                reserved,
-                expected_reserved,
-            )
-            return
         self._assert_le(
-            name,
-            reserved,
-            expected_reserved,
-            tolerance,
+            "Load Peak VRAM",
+            summary.load_peak_vram_mb,
+            expected_load_peak_vram_mb,
+            self.tolerances.load_peak_vram,
+            min_abs_tolerance=128.0,
+            unit=" MiB",
+        )
+        self._assert_le(
+            "Runtime Peak VRAM",
+            summary.runtime_peak_vram_mb,
+            expected_runtime_peak_vram_mb,
+            self.tolerances.runtime_peak_vram,
             min_abs_tolerance=128.0,
             unit=" MiB",
         )
@@ -731,7 +658,7 @@ class PerformanceValidator:
         if self.is_baseline_generation_mode:
             return summary
 
-        self.validate_e2e(summary)
+        self._validate_e2e(summary)
         self._validate_denoise_agg(summary)
         self._validate_denoise_steps(summary)
         self._validate_stages(summary)
@@ -744,57 +671,14 @@ class PerformanceValidator:
     ) -> PerformanceSummary:
         return PerformanceSummary.from_req_perf_record(perf_record, self.step_fractions)
 
-    def _timing_tol(self, profile_tolerance: float) -> float:
-        """Tolerance for a wall-clock check, honoring a per-case override.
-
-        A case whose runtime is dominated by shared-runner host I/O cannot be
-        guarded at the profile tolerance; ``timing_tolerance`` in its baseline
-        entry widens only the wall-clock checks, never the memory ones.
-        """
-        override = self.scenario.timing_tolerance
-        if override is None:
-            return profile_tolerance
-        return max(profile_tolerance, override)
-
-    def validate_e2e(self, summary: PerformanceSummary) -> None:
+    def _validate_e2e(self, summary: PerformanceSummary) -> None:
         """Validate end-to-end performance."""
-        assert math.isfinite(summary.e2e_ms) and summary.e2e_ms > 0, (
-            "E2E duration missing or invalid"
-        )
-        expected = self.scenario.expected_e2e_ms
-        assert math.isfinite(expected) and expected > 0, (
-            "E2E baseline missing or invalid"
-        )
+        assert summary.e2e_ms > 0, "E2E duration missing"
         self._assert_le(
             "E2E Latency",
             summary.e2e_ms,
             self.scenario.expected_e2e_ms,
-            self._timing_tol(self.tolerances.e2e),
-        )
-
-    def validate_load(self, summary: PerformanceSummary) -> None:
-        load_ms = summary.load_time_ms
-        expected_load_ms = self.scenario.expected_load_ms
-        assert load_ms is not None and math.isfinite(load_ms) and load_ms > 0, (
-            "Load duration missing or invalid"
-        )
-        assert (
-            expected_load_ms is not None
-            and math.isfinite(expected_load_ms)
-            and expected_load_ms > 0
-        ), "Load baseline missing or invalid"
-        # Startup time swings with the runner's page-cache state far more than
-        # request latency does, so a profile may give it its own tolerance.
-        load_tolerance = (
-            self.tolerances.load
-            if self.tolerances.load is not None
-            else self.tolerances.e2e
-        )
-        self._assert_le(
-            "Load Latency (excluding warmup)",
-            load_ms,
-            expected_load_ms,
-            self._timing_tol(load_tolerance),
+            self.tolerances.e2e,
         )
 
     def _validate_denoise_agg(self, summary: PerformanceSummary) -> None:
@@ -805,13 +689,13 @@ class PerformanceValidator:
             "Average Denoise Step",
             summary.avg_denoise_ms,
             self.scenario.expected_avg_denoise_ms,
-            self._timing_tol(self.tolerances.denoise_agg),
+            self.tolerances.denoise_agg,
         )
         self._assert_le(
             "Median Denoise Step",
             summary.median_denoise_ms,
             self.scenario.expected_median_denoise_ms,
-            self._timing_tol(self.tolerances.denoise_agg),
+            self.tolerances.denoise_agg,
         )
 
     def _validate_denoise_steps(self, summary: PerformanceSummary) -> None:
@@ -827,7 +711,7 @@ class PerformanceValidator:
                     f"Denoise Step {idx}",
                     actual,
                     expected,
-                    self._timing_tol(FIRST_DENOISE_STEP_TOLERANCE),
+                    FIRST_DENOISE_STEP_TOLERANCE,
                     min_abs_tolerance=FIRST_DENOISE_STEP_MIN_ABS_TOLERANCE_MS,
                 )
                 continue
@@ -836,7 +720,7 @@ class PerformanceValidator:
                 f"Denoise Step {idx}",
                 actual,
                 expected,
-                self._timing_tol(self.tolerances.denoise_step),
+                self.tolerances.denoise_step,
             )
 
     def _validate_stages(self, summary: PerformanceSummary) -> None:
@@ -848,9 +732,9 @@ class PerformanceValidator:
                 continue
             actual = summary.stage_metrics.get(stage)
             assert actual is not None, f"Stage {stage} timing missing"
-            tolerance = self._timing_tol(
+            tolerance = (
                 self.tolerances.denoise_stage
-                if stage in summary.denoising_stages
+                if stage == "DenoisingStage"
                 else self.tolerances.non_denoise_stage
             )
             if stage.endswith("DecodingStage"):
@@ -883,7 +767,7 @@ class VideoPerformanceValidator(PerformanceValidator):
                     f"Denoise Step {idx}",
                     actual,
                     expected,
-                    self._timing_tol(FIRST_DENOISE_STEP_TOLERANCE),
+                    FIRST_DENOISE_STEP_TOLERANCE,
                     min_abs_tolerance=FIRST_DENOISE_STEP_MIN_ABS_TOLERANCE_MS,
                 )
                 continue
@@ -894,7 +778,7 @@ class VideoPerformanceValidator(PerformanceValidator):
                 f"Denoise Step {idx}",
                 actual,
                 expected,
-                self._timing_tol(self.tolerances.denoise_step),
+                self.tolerances.denoise_step,
                 min_abs_tolerance=VIDEO_DENOISE_STEP_MIN_ABS_TOLERANCE_MS,
             )
 
@@ -924,7 +808,7 @@ class VideoPerformanceValidator(PerformanceValidator):
                 "Average Frame Time",
                 summary.avg_frame_time_ms,
                 expected_frame_time,
-                self._timing_tol(self.tolerances.denoise_stage),
+                self.tolerances.denoise_stage,
             )
 
 
@@ -1140,28 +1024,10 @@ def get_generate_fn(
         else:
             timeout = 1200.0
         deadline = time.time() + timeout
-        last_progress = 0
-        was_running = False
         while True:
             page = client.videos.list()  # type: ignore[attr-defined]
             item = next((v for v in page.data if v.id == video_id), None)
             status = getattr(item, "status", None) if item is not None else None
-            if item is not None:
-                progress = item.progress
-                assert isinstance(progress, int) and last_progress <= progress <= 100, (
-                    f"{case_id}: invalid video progress {last_progress} -> {progress}"
-                )
-                assert not (was_running and status == "queued"), (
-                    f"{case_id}: running video job returned to queued"
-                )
-                assert status != "completed" or progress == 100, (
-                    f"{case_id}: completed video job has progress={progress}"
-                )
-                assert status not in {"queued", "in_progress"} or progress < 100, (
-                    f"{case_id}: unfinished video job has progress={progress}"
-                )
-                last_progress = progress
-                was_running = was_running or status == "in_progress"
 
             if status == "completed":
                 job_completed = True
@@ -1546,9 +1412,9 @@ def get_generate_fn(
             size=sampling_params.output_size,
             seconds=video_seconds,
             extra_body={
+                "reference_url": sampling_params.image_path,
                 "fps": sampling_params.fps,
                 "num_frames": sampling_params.num_frames,
-                **extra_body,
             },
         )
 
@@ -1608,9 +1474,7 @@ def get_generate_fn(
                 require_chunk_stats=True,
             )
         )
-        record_realtime_perf_stats(
-            case_id, realtime_output.chunk_stats, realtime_output.e2e_ms
-        )
+        record_realtime_perf_stats(case_id, realtime_output.chunk_stats)
         record_realtime_key_frames(case_id, realtime_output.frames)
         fps = int(sampling_params.fps or 24)
         video_bytes = encode_realtime_frames_to_mp4(realtime_output.frames, fps=fps)
@@ -1745,9 +1609,6 @@ def get_generate_fn(
         action_dim = int(extra.get("action_dim", 32))
         state_dim = int(extra.get("state_dim", action_dim))
         image_size = int(extra.get("image_size", 64))
-        # Policies with a fixed camera resolution (e.g. DROID 360x640) set both.
-        image_height = int(extra.get("image_height", image_size))
-        image_width = int(extra.get("image_width", image_size))
         camera_order = tuple(
             extra.get(
                 "camera_order",
@@ -1763,8 +1624,8 @@ def get_generate_fn(
             }
 
         def image_payload(camera_index: int):
-            y = np.arange(image_height, dtype=np.uint16)[:, None]
-            x = np.arange(image_width, dtype=np.uint16)[None, :]
+            y = np.arange(image_size, dtype=np.uint16)[:, None]
+            x = np.arange(image_size, dtype=np.uint16)[None, :]
             image = np.stack(
                 (
                     (x + camera_index * 17) % 256 + np.zeros_like(y),

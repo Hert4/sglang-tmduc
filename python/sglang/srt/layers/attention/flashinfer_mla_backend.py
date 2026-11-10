@@ -20,19 +20,23 @@ More details can be found in https://docs.flashinfer.ai/api/mla.html
 
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Callable, Optional, Union
+from typing import TYPE_CHECKING, Callable, List, Optional, Union
 
 import torch
 
+from sglang.kernels.ops.attention.dsa.quant_k_cache import gather_dsa_kv_scales
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.flashinfer_backend import (
+    create_flashinfer_kv_indices_triton,
+)
 from sglang.srt.layers.dcp import (
     DecodeContextParallelMetadata,
     update_local_kv_lens_for_dcp,
 )
 from sglang.srt.layers.dcp.planner import plan_dcp_decode_metadata
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.kv_index_translator import KVIndexTable
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
@@ -47,7 +51,6 @@ from sglang.srt.speculative.spec_utils import (
     generate_draft_decode_kv_indices,
 )
 from sglang.srt.utils import (
-    get_cuda_graph_max_batch_size,
     is_flashinfer_available,
     next_power_of_2,
 )
@@ -57,7 +60,6 @@ if TYPE_CHECKING:
         FlashInferMlaAttnBackend,
     )
     from sglang.srt.layers.radix_attention import RadixAttention
-    from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpecInput
 
@@ -72,6 +74,48 @@ if is_flashinfer_available():
         BatchMLAPagedAttentionWrapper,
         BatchPrefillWithRaggedKVCacheWrapper,
     )
+
+
+_MLA_BF16_DEQUANT_SCRATCH = {}
+
+
+def _referenced_kv_to_bf16(k_fp8, kv_indices):
+    """Dequantize only referenced KV rows instead of the entire pool.
+    Allocate the persistent CUDA graph buffer outside inference mode.
+    """
+    key = (k_fp8.device, tuple(k_fp8.shape))
+    scratch = _MLA_BF16_DEQUANT_SCRATCH.get(key)
+    if scratch is None:
+        with torch.inference_mode(False):
+            scratch = torch.empty(
+                k_fp8.shape, dtype=torch.bfloat16, device=k_fp8.device
+            )
+        _MLA_BF16_DEQUANT_SCRATCH[key] = scratch
+    idx = kv_indices.long()
+    scratch[idx] = k_fp8[idx].to(torch.bfloat16)
+    return scratch
+
+
+def _verify_plan_indptr_cpu(bs, draft_token_num, seq_lens_cpu):
+    """Build verify indptr on CPU to avoid FlashInfer plan's blocking GPU-to-host synchronization."""
+    n = draft_token_num
+    qo_indptr = torch.arange(0, (bs + 1) * n, step=n, dtype=torch.int32)
+    kv_len_arr = seq_lens_cpu[:bs].to(torch.int32) + n
+    kv_indptr = torch.zeros(bs + 1, dtype=torch.int32)
+    kv_indptr[1:] = torch.cumsum(kv_len_arr, dim=0)
+    return qo_indptr, kv_indptr, kv_len_arr
+
+
+def _extend_plan_indptr_cpu(bs, seq_lens_cpu, extend_seq_lens_cpu):
+    """Build extend indptr on CPU to avoid FlashInfer plan's blocking GPU-to-host synchronization."""
+    kv_len_arr = seq_lens_cpu[:bs].to(torch.int32)
+    kv_indptr = torch.zeros(bs + 1, dtype=torch.int32)
+    kv_indptr[1:] = torch.cumsum(kv_len_arr, dim=0)
+    qo_indptr = torch.zeros(bs + 1, dtype=torch.int32)
+    qo_indptr[1:] = torch.cumsum(
+        torch.tensor(extend_seq_lens_cpu[:bs], dtype=torch.int32), dim=0
+    )
+    return qo_indptr, kv_indptr, kv_len_arr
 
 
 @dataclass
@@ -212,9 +256,8 @@ class FlashInferMhaChunkKVRunner:
 class FlashInferMLAAttnBackend(AttentionBackend):
     """Flashinfer attention kernels."""
 
-    # kv_indptr/qo_indptr are preallocated at (padded max bs + 1), where the
-    # padding only covers MLP-sync alignment; an extend batch can never carry
-    # more seqs than the req pool.
+    # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
+    # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
 
     # Verify metadata is ragged-layout aware via generate_attn_arg_prefill;
@@ -239,6 +282,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.kv_index_translator = model_runner.kv_index_translator
+        self.kv_read_tables = None
         self.enable_chunk_kv = (
             not skip_prefill
             and get_disagg().disaggregation_mode != "decode"
@@ -246,6 +290,24 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             and not get_exec().kernel.flashinfer_mla_disable_ragged
         )
         self.page_size = model_runner.page_size
+        self.qk_rope_head_dim = model_runner.model_config.qk_rope_head_dim
+        self.kv_lora_rank = model_runner.model_config.kv_lora_rank
+        self.dsa_scaled_kv_layout = self.token_to_kv_pool.dsa_kv_cache_store_fp8
+        self.use_dsa_scaled_kv = (
+            self.dsa_scaled_kv_layout and self.qk_rope_head_dim == 0
+        )
+        self._dsa_num_tiles = self.kv_lora_rank // 128
+        self._dsa_ckv_scale_buf = None
+        if self.use_dsa_scaled_kv:
+            kv_pool = self.token_to_kv_pool
+            self._dsa_ckv_scale_buf = torch.empty(
+                (kv_pool.size + kv_pool.page_size, 1, self._dsa_num_tiles),
+                dtype=torch.float32,
+                device=model_runner.device,
+            )
+        self.extend_scale_kv_indices = None
+        self.extend_scale_kv_indptr = None
+        self.extend_scale_kv_indptr_idx = 0
 
         # Allocate buffers
         # different from flashinfer zero_init_global_workspace_buffer
@@ -258,10 +320,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             ),
         )
 
-        # The eager / cuda-graph runners pad the request count to the
-        # attn-tp (and cp) alignment under MLP sync (DP attention, DeepEP,
-        # MegaMoE), so the dummy batch can exceed req_to_token_pool.size.
-        max_bs = get_cuda_graph_max_batch_size(model_runner.req_to_token_pool.size)
+        max_bs = model_runner.req_to_token_pool.size
         if kv_indptr_buf is None:
             self.kv_indptr = torch.zeros(
                 (max_bs + 1,), dtype=torch.int32, device=model_runner.device
@@ -289,6 +348,10 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         self.prefill_wrapper_ragged = BatchPrefillWithRaggedKVCacheWrapper(
             self.workspace_buffer, "NHD", backend=self.fmha_backend
         )
+
+        self.decode_bf16_kv_indices = None
+        self.extend_bf16_kv_indices = None
+        self.decode_fp8_native = get_platform().is_sm90
 
         if not self.skip_prefill:
             self.prefill_wrapper_paged = BatchMLAPagedAttentionWrapper(
@@ -346,6 +409,14 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         forward_mode = forward_batch.forward_mode
         spec_info = forward_batch.spec_info
 
+        # All flashinfer gathers run OUT-of-graph (plan time), so the
+        # capture-stable table is buffer reuse, not pointer stability.
+        kv_view = self.kv_index_translator.build_index_table(
+            req_pool_indices=req_pool_indices[:bs],
+            seq_lens=seq_lens[:bs],
+            into=self.kv_read_tables,
+        )
+
         if in_capture:
             num_tokens = forward_batch.positions.numel()
             seq_lens_sum = seq_lens.sum().item()
@@ -367,8 +438,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                     decode_wrapper=decode_wrapper,
                     init_metadata_replay=False,
                     spec_info=spec_info,
-                    req_pool_indices=req_pool_indices[:bs],
-                    plan=forward_batch.kv_loc_plan,
+                    kv_view=kv_view,
                 )
                 self.decode_cuda_graph_metadata[bs] = decode_wrapper
                 self.forward_metadata = DecodeMetadata(decode_wrapper)
@@ -393,7 +463,6 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 raise ValueError(f"Invalid mode: {forward_mode=}")
 
             self._apply_cuda_graph_metadata(
-                plan=forward_batch.kv_loc_plan,
                 bs=bs,
                 req_pool_indices=req_pool_indices,
                 seq_lens=seq_lens,
@@ -402,6 +471,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 spec_info=spec_info,
                 seq_lens_cpu=seq_lens_cpu,
                 in_capture=True,
+                kv_view=kv_view,
             )
             if forward_mode.is_target_verify() and (
                 spec_info is None
@@ -411,7 +481,6 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 prefill_wrapper.plan = partial(fast_mla_prefill_plan, prefill_wrapper)
         else:
             self._apply_cuda_graph_metadata(
-                plan=forward_batch.kv_loc_plan,
                 bs=bs,
                 req_pool_indices=req_pool_indices,
                 seq_lens=seq_lens,
@@ -419,17 +488,18 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 forward_mode=forward_mode,
                 spec_info=spec_info,
                 seq_lens_cpu=forward_batch.seq_lens_cpu,
+                kv_view=kv_view,
             )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        kv_view = self.kv_index_translator.index_table_for_batch(forward_batch)
         if forward_batch.forward_mode.is_decode_or_idle():
             self.indices_updater_decode.update(
                 forward_batch.seq_lens,
                 forward_batch.seq_lens_sum,
                 decode_wrapper=self.decode_wrapper,
                 init_metadata_replay=False,
-                req_pool_indices=forward_batch.req_pool_indices,
-                plan=forward_batch.kv_loc_plan,
+                kv_view=kv_view,
             )
             self.forward_metadata = DecodeMetadata(self.decode_wrapper)
         elif forward_batch.forward_mode.is_target_verify():
@@ -441,14 +511,20 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 prefill_wrapper_paged=self.prefill_wrapper_verify,
                 use_ragged=False,
                 spec_info=forward_batch.spec_info,
-                plan=forward_batch.kv_loc_plan,
+                is_verify=True,
+                seq_lens_cpu=forward_batch.seq_lens_cpu,
+                kv_view=kv_view,
             )
             self.forward_metadata = PrefillMetadata(self.prefill_wrapper_verify, False)
+            self.extend_scale_kv_indices = self.extend_bf16_kv_indices
+            self.extend_scale_kv_indptr = None
+            self.extend_scale_kv_indptr_idx = 0
         else:
             prefix_lens = forward_batch.extend_prefix_lens
             extend_no_prefix = not any(forward_batch.extend_prefix_lens_cpu)
             use_ragged = (
                 not get_exec().kernel.flashinfer_mla_disable_ragged
+                and self.qk_rope_head_dim > 0
                 and extend_no_prefix
                 # Captured prefill (tc_piecewise or breakable) must use paged
                 # prefill: it stays compatible with prefix cache, and the ragged
@@ -490,7 +566,9 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 qo_indptr_cpu=qo_indptr_cpu,
                 kv_indptr_cpu=kv_indptr_cpu,
                 kv_len_arr_cpu=kv_len_arr_cpu,
-                plan=forward_batch.kv_loc_plan,
+                seq_lens_cpu=forward_batch.seq_lens_cpu,
+                extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                kv_view=kv_view,
             )
             self.forward_metadata = PrefillMetadata(
                 self.prefill_wrapper_paged, use_ragged
@@ -502,6 +580,9 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         max_num_tokens: int,
         kv_indices_buf: Optional[torch.Tensor] = None,
     ):
+        self.kv_read_tables = self.kv_index_translator.make_capture_tables(
+            max_bs=max_bs, max_context_len=self.max_context_len
+        )
         if kv_indices_buf is None:
             cuda_graph_kv_indices = torch.zeros(
                 (max_bs * self.max_context_len,),
@@ -538,7 +619,6 @@ class FlashInferMLAAttnBackend(AttentionBackend):
 
     def _apply_cuda_graph_metadata(
         self,
-        plan: KVLocPlan,
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
@@ -546,6 +626,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         forward_mode: ForwardMode,
         spec_info: Optional[SpecInput],
         seq_lens_cpu: Optional[torch.Tensor],
+        kv_view: KVIndexTable,
         in_capture: bool = False,
     ):
         """Shared capture+replay body for the cuda-graph init path.
@@ -573,15 +654,14 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 decode_wrapper=self.decode_cuda_graph_metadata[bs],
                 init_metadata_replay=True,
                 spec_info=spec_info,
-                req_pool_indices=req_pool_indices[:bs],
-                plan=plan,
+                kv_view=kv_view,
                 **self.fast_decode_kwargs,
             )
         elif forward_mode.is_target_verify():
             # build host indptr/len arrays for target-verify fast plan path
-            assert seq_lens_cpu is not None and spec_info is not None, (
-                "target-verify cuda-graph replay requires host-resident seq_lens_cpu"
-            )
+            assert (
+                seq_lens_cpu is not None and spec_info is not None
+            ), "target-verify cuda-graph replay requires host-resident seq_lens_cpu"
             ndt = spec_info.draft_token_num
             self.fast_plan_qo_indptr_cpu[: bs + 1] = torch.arange(
                 0, (bs + 1) * ndt, ndt, dtype=torch.int32
@@ -625,8 +705,13 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                     if use_generic_fast_plan
                     else None
                 ),
-                plan=plan,
+                is_verify=True,
+                seq_lens_cpu=seq_lens_cpu,
+                kv_view=kv_view,
             )
+            self.extend_scale_kv_indices = self.cuda_graph_kv_indices
+            self.extend_scale_kv_indptr = self.cuda_graph_kv_indptr
+            self.extend_scale_kv_indptr_idx = bs
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
 
@@ -714,6 +799,8 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             assert q_rope is None
             assert k_rope is None
             return self.mha_chunk_kv_cache.forward(q, k, v, layer, forward_batch)
+
+        cache_loc = forward_batch.out_cache_loc
         logits_soft_cap = layer.logit_cap
         prefill_wrapper_paged = self.forward_metadata.prefill_wrapper
 
@@ -722,13 +809,11 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             assert v is not None
             if save_kv_cache:
                 if k_rope is not None:
-                    self.token_to_kv_pool.set_mla_kv_buffer(
-                        layer, KVWriteLoc.for_batch(forward_batch), k, k_rope
-                    )
+                    self.token_to_kv_pool.set_mla_kv_buffer(layer, cache_loc, k, k_rope)
                 else:
-                    self.token_to_kv_pool.set_kv_buffer(
-                        layer, KVWriteLoc.for_batch(forward_batch), k, v
-                    )
+                    self.token_to_kv_pool.set_kv_buffer(layer, cache_loc, k, v)
+        if self.qk_rope_head_dim == 0:
+            q_rope = None
         if q_rope is not None:
             q = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
@@ -756,9 +841,9 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 forward_batch.attn_dcp_metadata is not None
                 and forward_batch.attn_dcp_metadata.dcp_kv_buffer is not None
             ):
-                k_buf = forward_batch.attn_dcp_metadata.dcp_kv_buffer.to(q.dtype)
+                k_buf = forward_batch.attn_dcp_metadata.dcp_kv_buffer
             else:
-                k_buf = self.token_to_kv_pool.get_key_buffer(layer.layer_id).to(q.dtype)
+                k_buf = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
             if q_rope is None:
                 qall = q.view(-1, layer.tp_q_head_num, layer.head_dim)
                 q, q_rope = (
@@ -766,15 +851,83 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                     qall[:, :, layer.v_head_dim :],
                 )
             o = q.new_empty(q.shape)
+            fp8_run_kwargs = {}
+            if k_buf.dtype == torch.float8_e4m3fn:
+                if self.use_dsa_scaled_kv:
+                    k_buf, fp8_run_kwargs = self._scaled_fp8_kv_kwargs(
+                        k_buf,
+                        (
+                            self.extend_scale_kv_indices
+                            if forward_batch.forward_mode.is_target_verify()
+                            else self.extend_bf16_kv_indices
+                        ),
+                        (
+                            self.extend_scale_kv_indptr
+                            if forward_batch.forward_mode.is_target_verify()
+                            else None
+                        ),
+                        self.extend_scale_kv_indptr_idx,
+                    )
+                elif (
+                    forward_batch.forward_mode.is_target_verify()
+                    and self.decode_fp8_native
+                ):
+                    kv_scale = (
+                        layer.k_scale_float if layer.k_scale_float is not None else 1.0
+                    )
+                    fp8_run_kwargs = {"ckv_scale": kv_scale, "kpe_scale": kv_scale}
+                else:
+                    k_buf = self._dequant_referenced_kv_extend(k_buf)
+            elif k_buf.dtype != q.dtype:
+                k_buf = k_buf.to(q.dtype)
             o = prefill_wrapper_paged.run(
                 q,
                 q_rope,
                 k_buf[:, :, : layer.v_head_dim],
                 k_buf[:, :, layer.v_head_dim :],
                 out=o,
+                **fp8_run_kwargs,
             )
 
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+    def _dequant_referenced_kv(self, k_fp8):
+        idx = self.decode_bf16_kv_indices
+        if idx is None:
+            return k_fp8.to(torch.bfloat16)
+        return _referenced_kv_to_bf16(k_fp8, idx)
+
+    def _dequant_referenced_kv_extend(self, k_fp8):
+        idx = self.extend_bf16_kv_indices
+        if idx is None:
+            return k_fp8.to(torch.bfloat16)
+        return _referenced_kv_to_bf16(k_fp8, idx)
+
+    def _scaled_fp8_kv_kwargs(self, k_fp8, kv_indices, kv_indptr=None, kv_indptr_idx=0):
+        """Gather referenced per-group FP8 scales into an index-compatible persistent buffer."""
+        assert self.use_dsa_scaled_kv
+        assert self._dsa_ckv_scale_buf is not None
+        scale_src = k_fp8[
+            :, :, self.kv_lora_rank : self.kv_lora_rank + self._dsa_num_tiles * 4
+        ].view(torch.float32)
+        if kv_indptr is not None:
+            gather_dsa_kv_scales(
+                scale_src,
+                self._dsa_ckv_scale_buf,
+                kv_indices,
+                kv_indptr,
+                kv_indptr_idx,
+            )
+        elif kv_indices is None:
+            self._dsa_ckv_scale_buf.copy_(scale_src)
+        else:
+            idx = kv_indices.long()
+            self._dsa_ckv_scale_buf[idx] = scale_src[idx]
+        return k_fp8[:, :, : self.kv_lora_rank], {
+            "ckv_scale": 1.0,
+            "kpe_scale": 1.0,
+            "ckv_scale_arr": self._dsa_ckv_scale_buf,
+        }
 
     def forward_decode(
         self,
@@ -789,6 +942,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         k_rope: Optional[torch.Tensor] = None,
     ):
         decode_wrapper = self.forward_metadata.decode_wrapper
+        cache_loc = forward_batch.out_cache_loc
 
         if k is not None:
             assert v is not None
@@ -796,19 +950,21 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 if k_rope is not None:
                     self.token_to_kv_pool.set_mla_kv_buffer(
                         layer,
-                        KVWriteLoc.for_batch(forward_batch),
+                        cache_loc,
                         k,
                         k_rope,
                     )
                 else:
                     self.token_to_kv_pool.set_kv_buffer(
                         layer,
-                        KVWriteLoc.for_batch(forward_batch),
+                        cache_loc,
                         k,
                         v,
                     )
 
         # Reshape inputs
+        if self.qk_rope_head_dim == 0:
+            q_rope = None
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
@@ -819,7 +975,22 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             q_nope = reshaped_q[:, :, : layer.v_head_dim]
             q_rope = reshaped_q[:, :, layer.v_head_dim :]
 
-        k_buffer = self.token_to_kv_pool.get_key_buffer(layer.layer_id).to(q.dtype)
+        k_buffer = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        fp8_run_kwargs = {}
+        if k_buffer.dtype == torch.float8_e4m3fn:
+            if self.use_dsa_scaled_kv:
+                k_buffer, fp8_run_kwargs = self._scaled_fp8_kv_kwargs(
+                    k_buffer, self.decode_bf16_kv_indices
+                )
+            elif self.decode_fp8_native:
+                kv_scale = (
+                    layer.k_scale_float if layer.k_scale_float is not None else 1.0
+                )
+                fp8_run_kwargs = {"ckv_scale": kv_scale, "kpe_scale": kv_scale}
+            else:
+                k_buffer = self._dequant_referenced_kv(k_buffer)
+        elif k_buffer.dtype != q.dtype:
+            k_buffer = k_buffer.to(q.dtype)
 
         o = q_nope.new_empty(q_nope.shape)
         # for decode and dcp_world_size > 1, lse should be returned to compute final attn_out
@@ -834,6 +1005,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             return_lse=(
                 forward_batch.forward_mode.is_decode() and get_parallel().dcp_enabled
             ),
+            **fp8_run_kwargs,
         )
         if isinstance(o, tuple):
             out, lse = o
@@ -855,6 +1027,11 @@ class FlashInferMLAIndicesUpdaterDecode:
         self.qk_rope_head_dim = model_runner.model_config.qk_rope_head_dim
         self.scaling = model_runner.model_config.scaling
         self.data_type = model_runner.dtype
+        self.kv_data_type = (
+            model_runner.kv_cache_dtype
+            if model_runner.kv_cache_dtype == torch.float8_e4m3fn
+            else model_runner.dtype
+        )
         self.attn_backend = attn_backend
 
         # Buffers and wrappers
@@ -869,8 +1046,7 @@ class FlashInferMLAIndicesUpdaterDecode:
         init_metadata_replay: bool = False,
         spec_info: Optional[SpecInput] = None,
         *,
-        plan: KVLocPlan,
-        req_pool_indices: torch.Tensor,
+        kv_view: KVIndexTable,
         **fast_decode_kwargs,
     ):
         decode_wrapper = decode_wrapper or self.decode_wrapper
@@ -882,8 +1058,7 @@ class FlashInferMLAIndicesUpdaterDecode:
             self.kv_indptr,
             init_metadata_replay,
             spec_info,
-            plan=plan,
-            req_pool_indices=req_pool_indices,
+            kv_view=kv_view,
             **fast_decode_kwargs,
         )
 
@@ -897,8 +1072,7 @@ class FlashInferMLAIndicesUpdaterDecode:
         init_metadata_replay: bool = False,
         spec_info: Optional[SpecInput] = None,
         *,
-        plan: KVLocPlan,
-        req_pool_indices: torch.Tensor,
+        kv_view: KVIndexTable,
         **fast_decode_kwargs,
     ):
         bs = len(paged_kernel_lens)
@@ -916,19 +1090,19 @@ class FlashInferMLAIndicesUpdaterDecode:
                 if not init_metadata_replay
                 else fast_decode_kwargs["kv_indices"]
             )
-            translator = self.attn_backend.kv_index_translator
-            is_translated = translator.pack_read_stream(
-                plan,
-                req_pool_indices=req_pool_indices,
-                seq_lens=paged_kernel_lens,
-                indptr=kv_indptr,
-                out=kv_indices,
+            create_flashinfer_kv_indices_triton[(bs,)](
+                kv_view.ids,
+                kv_view.row_ids,
+                paged_kernel_lens,
+                kv_indptr,
+                None,
+                kv_indices,
+                kv_view.row_stride,
+                ENTRY_PAGE_SIZE=kv_view.entry_page_size,
             )
 
-            # The stream above is deliberately VIRTUAL under DCP.
-            n_kernel_ids = paged_kernel_lens_sum
             if get_parallel().dcp_enabled:
-                n_kernel_ids = plan_dcp_decode_metadata(
+                plan_dcp_decode_metadata(
                     kv_lens,
                     kv_indptr,
                     kv_indices,
@@ -936,24 +1110,13 @@ class FlashInferMLAIndicesUpdaterDecode:
                     fast_decode_kwargs,
                     bs,
                 )
-            # Written back IN PLACE: on cuda-graph replay `kv_indices` IS the
-            # capture-stable buffer the captured wrapper reads, so rebinding the
-            # local name would leave the graph on virtual ids. Only the prefix
-            # just filled is translated; the stale tail never indexes v2p.
-            if (
-                not is_translated
-                and n_kernel_ids > 0
-                and translator.needs_read_translate
-            ):
-                valid = kv_indices[:n_kernel_ids]
-                valid.copy_(translator.translate_dcp_read_ids(valid))
         else:
             kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
-            if not init_metadata_replay:
-                # FlashInfer >= 0.7.0 rejects a plan whose kv_len_arr disagrees with
-                # kv_indptr, and a draft branch spans its prefix plus one per step.
-                # Replay plans through fast_mla_decode_plan, which skips that check.
-                kv_lens = (kv_indptr[1:] - kv_indptr[:-1]).to(torch.int32)
+
+        self.attn_backend.decode_bf16_kv_indices = kv_indices
+        plan_kv_data_type = (
+            self.kv_data_type if self.attn_backend.decode_fp8_native else self.data_type
+        )
 
         if not init_metadata_replay:
             wrapper.plan(
@@ -968,7 +1131,7 @@ class FlashInferMLAIndicesUpdaterDecode:
                 False,
                 sm_scale,
                 self.data_type,
-                self.data_type,
+                plan_kv_data_type,
             )
         else:
             wrapper.plan(
@@ -983,7 +1146,7 @@ class FlashInferMLAIndicesUpdaterDecode:
                 False,
                 sm_scale,
                 self.data_type,
-                self.data_type,
+                plan_kv_data_type,
             )
 
 
@@ -1000,11 +1163,20 @@ class FlashInferMLAIndicesUpdaterPrefill:
         self.scaling = model_runner.model_config.scaling
         self.data_type = model_runner.dtype
         self.q_data_type = model_runner.dtype
+        self.kv_data_type = (
+            model_runner.kv_cache_dtype
+            if model_runner.kv_cache_dtype == torch.float8_e4m3fn
+            else model_runner.dtype
+        )
         self.attn_backend = attn_backend
 
         # Buffers and wrappers
         self.kv_indptr = attn_backend.kv_indptr
         self.qo_indptr = attn_backend.qo_indptr
+        # Kept ONLY for the spec-info branch (generate_attn_arg_prefill), which
+        # is static-pool-only: unified memory asserts spec off. The normal
+        # builder sources from the per-batch KVIndexTable.
+        self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.prefill_wrapper_ragged = attn_backend.prefill_wrapper_ragged
 
     def update(
@@ -1019,10 +1191,13 @@ class FlashInferMLAIndicesUpdaterPrefill:
         attn_dcp_metadata: Optional[DecodeContextParallelMetadata] = None,
         fast_verify_plan_kwargs: Optional[dict] = None,
         *,
-        plan: KVLocPlan,
+        kv_view: KVIndexTable,
         qo_indptr_cpu: Optional[torch.Tensor] = None,
         kv_indptr_cpu: Optional[torch.Tensor] = None,
         kv_len_arr_cpu: Optional[torch.Tensor] = None,
+        is_verify: bool = False,
+        seq_lens_cpu: Optional[torch.Tensor] = None,
+        extend_seq_lens_cpu: Optional[List[int]] = None,
     ):
         if use_ragged:
             paged_kernel_lens = prefix_lens
@@ -1045,10 +1220,13 @@ class FlashInferMLAIndicesUpdaterPrefill:
             spec_info,
             attn_dcp_metadata=attn_dcp_metadata,
             fast_verify_plan_kwargs=fast_verify_plan_kwargs,
-            plan=plan,
             qo_indptr_cpu=qo_indptr_cpu,
             kv_indptr_cpu=kv_indptr_cpu,
             kv_len_arr_cpu=kv_len_arr_cpu,
+            is_verify=is_verify,
+            seq_lens_cpu=seq_lens_cpu,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            kv_view=kv_view,
         )
 
     def call_begin_forward(
@@ -1067,10 +1245,13 @@ class FlashInferMLAIndicesUpdaterPrefill:
         attn_dcp_metadata: Optional[DecodeContextParallelMetadata] = None,
         fast_verify_plan_kwargs: Optional[dict] = None,
         *,
-        plan: KVLocPlan,
+        kv_view: KVIndexTable,
         qo_indptr_cpu: Optional[torch.Tensor] = None,
         kv_indptr_cpu: Optional[torch.Tensor] = None,
         kv_len_arr_cpu: Optional[torch.Tensor] = None,
+        is_verify: bool = False,
+        seq_lens_cpu: Optional[torch.Tensor] = None,
+        extend_seq_lens_cpu: Optional[List[int]] = None,
     ):
         bs = len(seq_lens)
         sm_scale = self.scaling
@@ -1084,12 +1265,15 @@ class FlashInferMLAIndicesUpdaterPrefill:
                 dtype=torch.int32,
                 device=req_pool_indices.device,
             )
-            self.attn_backend.kv_index_translator.pack_read_stream(
-                plan,
-                req_pool_indices=req_pool_indices,
-                seq_lens=paged_kernel_lens,
-                indptr=kv_indptr,
-                out=kv_indices,
+            create_flashinfer_kv_indices_triton[(bs,)](
+                kv_view.ids,
+                kv_view.row_ids,
+                paged_kernel_lens,
+                kv_indptr,
+                None,
+                kv_indices,
+                kv_view.row_stride,
+                ENTRY_PAGE_SIZE=kv_view.entry_page_size,
             )
             qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
             qo_indptr = qo_indptr[: bs + 1]
@@ -1097,11 +1281,10 @@ class FlashInferMLAIndicesUpdaterPrefill:
         elif fast_verify_plan_kwargs is not None:
             kv_indices, kv_indptr, qo_indptr, custom_mask = (
                 spec_info.generate_attn_arg_prefill(
-                    req_pool_indices=req_pool_indices,
-                    paged_kernel_lens=paged_kernel_lens,
-                    paged_kernel_lens_sum=paged_kernel_lens_sum,
-                    translator=self.attn_backend.kv_index_translator,
-                    plan=plan,
+                    req_pool_indices,
+                    paged_kernel_lens,
+                    paged_kernel_lens_sum,
+                    self.req_to_token,
                     kv_indices_buf=fast_verify_plan_kwargs["kv_indices_buf"],
                 )
             )
@@ -1110,14 +1293,14 @@ class FlashInferMLAIndicesUpdaterPrefill:
             # TODO: Support topk > 1 with custom mask
             kv_indices, kv_indptr, qo_indptr, custom_mask = (
                 spec_info.generate_attn_arg_prefill(
-                    req_pool_indices=req_pool_indices,
-                    paged_kernel_lens=paged_kernel_lens,
-                    paged_kernel_lens_sum=paged_kernel_lens_sum,
-                    translator=self.attn_backend.kv_index_translator,
-                    plan=plan,
+                    req_pool_indices,
+                    paged_kernel_lens,
+                    paged_kernel_lens_sum,
+                    self.req_to_token,
                 )
             )
 
+        self.attn_backend.extend_bf16_kv_indices = kv_indices
         if use_ragged:
             # ragged prefill
             wrapper_ragged.begin_forward(
@@ -1157,14 +1340,38 @@ class FlashInferMLAIndicesUpdaterPrefill:
                 # built from full seq_lens and don't match, so fall back to GPU.
                 qo_indptr_cpu = kv_indptr_cpu = kv_len_arr_cpu = None
 
-            plan_qo_indptr = qo_indptr if qo_indptr_cpu is None else qo_indptr_cpu
-            plan_kv_indptr = kv_indptr if kv_indptr_cpu is None else kv_indptr_cpu
-            plan_kv_len_arr = (
-                kv_indptr[1:] - kv_indptr[:-1]
-                if kv_len_arr_cpu is None
-                else kv_len_arr_cpu
+            if qo_indptr_cpu is not None:
+                plan_qo_indptr = qo_indptr_cpu
+                plan_kv_indptr = kv_indptr_cpu
+                plan_kv_len_arr = kv_len_arr_cpu
+            elif (
+                is_verify
+                and seq_lens_cpu is not None
+                and attn_dcp_metadata is None
+                and spec_info is not None
+            ):
+                plan_qo_indptr, plan_kv_indptr, plan_kv_len_arr = (
+                    _verify_plan_indptr_cpu(bs, spec_info.draft_token_num, seq_lens_cpu)
+                )
+            elif (
+                spec_info is None
+                and seq_lens_cpu is not None
+                and extend_seq_lens_cpu is not None
+                and attn_dcp_metadata is None
+            ):
+                plan_qo_indptr, plan_kv_indptr, plan_kv_len_arr = (
+                    _extend_plan_indptr_cpu(bs, seq_lens_cpu, extend_seq_lens_cpu)
+                )
+            else:
+                plan_qo_indptr = qo_indptr
+                plan_kv_indptr = kv_indptr
+                plan_kv_len_arr = kv_indptr[1:] - kv_indptr[:-1]
+            plan_kv_data_type = (
+                self.kv_data_type
+                if (is_verify and self.attn_backend.decode_fp8_native)
+                or self.attn_backend.use_dsa_scaled_kv
+                else self.data_type
             )
-
             wrapper_paged.plan(
                 plan_qo_indptr,
                 plan_kv_indptr,
@@ -1177,7 +1384,7 @@ class FlashInferMLAIndicesUpdaterPrefill:
                 True,
                 sm_scale,
                 self.q_data_type,
-                self.data_type,
+                plan_kv_data_type,
             )
 
 
@@ -1201,10 +1408,7 @@ class FlashInferMLAMultiStepDraftBackend:
         self.speculative_num_steps = speculative_num_steps
         self.generate_draft_decode_kv_indices = generate_draft_decode_kv_indices
 
-        max_bs = (
-            get_cuda_graph_max_batch_size(model_runner.req_to_token_pool.size)
-            * self.topk
-        )
+        max_bs = model_runner.req_to_token_pool.size * self.topk
         self.kv_indptr = torch.zeros(
             (
                 self.speculative_num_steps,
@@ -1236,7 +1440,6 @@ class FlashInferMLAMultiStepDraftBackend:
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.pool_len = model_runner.req_to_token_pool.req_to_token.shape[1]
         self.page_size = get_schedule().page_size
-        self.kv_index_translator = model_runner.kv_index_translator
 
     def common_template(
         self,
@@ -1259,30 +1462,22 @@ class FlashInferMLAMultiStepDraftBackend:
             seq_lens_sum=seq_lens_sum,
         )
 
-        src = self.kv_index_translator.read_source(
-            forward_batch.kv_loc_plan,
-            req_pool_indices=forward_batch.req_pool_indices,
-            bs=num_seqs,
-        )
         self.generate_draft_decode_kv_indices[
             (self.speculative_num_steps, num_seqs, self.topk)
         ](
-            src.row_ids,
-            src.ids,
+            forward_batch.req_pool_indices,
+            self.req_to_token_pool.req_to_token,
             forward_batch.seq_lens,
             kv_indices_buffer,
             self.kv_indptr,
             forward_batch.positions,
-            src.row_stride,
+            self.pool_len,
             kv_indices_buffer.shape[1],
             self.kv_indptr.shape[1],
             next_power_of_2(num_seqs),
             next_power_of_2(self.speculative_num_steps),
             next_power_of_2(bs),
             self.page_size,
-            ENTRY_PAGE_SIZE=src.entry_page_size,
-            v2p=src.v2p,
-            TRANSLATE=src.v2p is not None,
         )
 
         assert forward_batch.spec_info is not None

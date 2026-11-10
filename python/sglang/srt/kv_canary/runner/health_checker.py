@@ -31,14 +31,12 @@ class KernelRunCounterHealthChecker:
         self,
         *,
         config: CanaryConfig,
-        is_draft_runner: bool,
         device_state: CanaryDeviceState,
         active_tags: tuple[CanaryLaunchTag, ...],
         outer_step_counter_getter: Callable[[], int],
-        d2h_stream: torch.Stream,
+        d2h_stream: torch.cuda.Stream,
     ) -> None:
         self._config = config
-        self._is_draft_runner = is_draft_runner
         self._device_state = device_state
         self._active_tags = active_tags
         self._outer_step_counter_getter = outer_step_counter_getter
@@ -78,8 +76,6 @@ class KernelRunCounterHealthChecker:
 
     def _expected_active_tags_for_health_check(self) -> tuple[CanaryLaunchTag, ...]:
         tags = self._active_tags
-        # The scheduler attaches the radix cache only to the target runner, so
-        # only its sweep launches; a missing attach there must still fail here.
-        if self._config.sweep_interval <= 0 or self._is_draft_runner:
+        if self._config.sweep_interval <= 0:
             tags = tuple(tag for tag in tags if tag not in _SWEEP_TAGS)
         return tuple(tag for tag in tags if passes_v_half_gate(tag))

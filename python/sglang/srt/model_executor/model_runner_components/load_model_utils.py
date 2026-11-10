@@ -5,7 +5,7 @@ import logging
 import os
 import socket
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 import torch
@@ -16,16 +16,12 @@ from sglang.srt.arg_groups.overrides import (
     modelexpress_url_of,
 )
 from sglang.srt.configs.device_config import DeviceConfig
-from sglang.srt.configs.load_config import (
-    _DEFAULT_LOAD_GROUP,
-    LoadConfig,
-    LoadFormat,
-    LoadGroup,
-)
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.debug_utils.tensor_dump_forward_hook import (
     register_forward_hook_for_model,
 )
+from sglang.srt.distributed import get_tp_group
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
 from sglang.srt.model_loader.loader import get_model_loader
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
@@ -38,7 +34,6 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_observability,
-    get_parallel,
 )
 from sglang.srt.utils.common import is_npu
 from sglang.srt.utils.network import NetworkAddress
@@ -73,8 +68,8 @@ def maybe_precompile_model_kernels_after_loading(model, device: str) -> None:
 class LoadedModel(msgspec.Struct, frozen=True, kw_only=True):
     loader: Any
     model: Any
-    remote_instance_weight_info: Any | None
-    startup_weight_load: Any | None = None
+    remote_instance_weight_info: Optional[Any]
+    startup_weight_load: Optional[Any] = None
 
 
 def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
@@ -92,16 +87,14 @@ def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
 
 
 def maybe_trigger_remote_instance_nccl_send_group(
-    *, tp_rank: int, load_format: str | None = None
+    *, tp_rank: int, load_format: Optional[str] = None
 ) -> None:
     """``load_format`` is this runner's effective format: a draft loading under
     ``--speculative-draft-draft-load-format`` needs its own send group, and the
     target's format cannot answer for it."""
     if (
-        (load_format or get_model().load_format) == LoadFormat.REMOTE_INSTANCE
-        and get_model().remote_instance_weight_loader_backend
-        == RemoteInstanceWeightLoaderBackend.NCCL
-    ):
+        load_format or get_model().load_format
+    ) == LoadFormat.REMOTE_INSTANCE and get_model().remote_instance_weight_loader_backend == RemoteInstanceWeightLoaderBackend.NCCL:
         if tp_rank == 0:
             instance_ip = NetworkAddress.resolve_host(socket.gethostname())
             t = threading.Thread(
@@ -137,11 +130,12 @@ def load_kv_cache_scales(*, model, kv_cache_dtype: str) -> None:
         else:
             logger.warning(
                 "Using FP8 KV cache but no scaling factors "
-                "provided. Defaulting to scaling factors of 1.0."
+                "provided. Defaulting to scaling factors of 1.0. "
+                "This may lead to less accurate results!"
             )
 
 
-def resolve_sliding_window_size(model, model_config: ModelConfig) -> int | None:
+def resolve_sliding_window_size(model, model_config: ModelConfig) -> Optional[int]:
     # Parse other args
     sliding_window_size = None
     if hasattr(model, "get_attention_sliding_window_size"):
@@ -201,13 +195,12 @@ def build_load_config(
     *,
     server_args: ServerArgs,
     tp_rank: int,
-    load_format: str | None = None,
+    load_format: Optional[str] = None,
     remote_instance_weight_transporter_engine: Any,
     remote_instance_weight_transporter_session_id: str,
-    draft_model_idx: int | None,
+    draft_model_idx: Optional[int],
     weight_cache_mode: str,
-    weight_cache_socket: str | None,
-    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+    weight_cache_socket: Optional[str],
 ) -> LoadConfig:
     from sglang.srt.configs.modelopt_config import ModelOptConfig
 
@@ -237,7 +230,6 @@ def build_load_config(
         draft_model_idx=draft_model_idx,
         weight_cache_mode=weight_cache_mode,
         weight_cache_socket=weight_cache_socket,
-        load_group=load_group,
     )
 
 
@@ -262,6 +254,7 @@ def maybe_enable_ipc_weight_cache(
 
 def load_model_with_memory_saver(
     *,
+    server_args: ServerArgs,
     model_config: ModelConfig,
     load_config: LoadConfig,
     device: str,
@@ -275,34 +268,19 @@ def load_model_with_memory_saver(
     if not is_draft_worker:
         architectures = model_config.hf_config.architectures or []
         is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
-        ple_offload_embedding = get_exec().offload.ple_offload_embedding
-        if ple_offload_embedding and not is_qwen4_exp:
+        # Doc qua bag da resolve chu KHONG doc thuoc tinh tho tren server_args:
+        # truong nay khai `resolvable=True, NS("exec.offload")`, va kien truc moi
+        # khong ghi nguoc gia tri da giai ve field. Doc tho se bo qua mac dinh tu
+        # dong ma _qwen4_exp_overrides dat (BF16+CUDA -> True), khien bang PLE
+        # ~102 GB o lai GPU va OOM tren 1xH200 mot cach am tham.
+        ple_offload = get_exec().offload.ple_offload_embedding
+        if ple_offload and not is_qwen4_exp:
             raise ValueError(
-                "--ple-offload-embedding only supports Qwen4ExpForConditionalGeneration"
+                "--ple-offload-embedding only supports "
+                "Qwen4ExpForConditionalGeneration"
             )
         if is_qwen4_exp:
-            model_config.hf_text_config.ple_offload_embedding = ple_offload_embedding
-            model_config.hf_text_config.ple_offload_backend = (
-                get_exec().offload.ple_offload_backend
-            )
-            if get_exec().offload.ple_offload_backend != "file":
-                model_config.hf_text_config.ple_offload_dir = (
-                    get_exec().offload.ple_offload_dir
-                )
-            else:
-                from sglang.srt.models.qwen4_exp_ple_table import (
-                    check_file_backend_supported,
-                    default_ple_table_dir,
-                )
-
-                model_config.hf_text_config.ple_offload_dir = (
-                    get_exec().offload.ple_offload_dir
-                    or default_ple_table_dir(get_model().model_path)
-                )
-                if ple_offload_embedding and device == "cuda":
-                    check_file_backend_supported(
-                        torch.cuda.current_device() if torch.cuda.is_available() else 0
-                    )
+            model_config.hf_text_config.ple_offload_embedding = ple_offload
 
     enable_cpu_backup = get_exec().features.enable_weights_cpu_backup or (
         is_draft_worker and get_exec().features.enable_draft_weights_cpu_backup
@@ -329,7 +307,7 @@ def load_model_with_memory_saver(
             model_config=model_config,
         )
         device_config = DeviceConfig(device, gpu_id)
-        if get_model().is_startup_weight_load_overlap:
+        if server_args.is_startup_weight_load_overlap:
             from sglang.srt.model_executor.model_runner_components.startup_weight_load import (
                 StartupWeightLoadManager,
             )
@@ -373,19 +351,19 @@ def load_model_with_memory_saver(
 
 def dist_barrier_after_load(
     *,
-    elastic_ep_backend: str | None,
+    elastic_ep_backend: Optional[str],
     tp_rank: int,
     is_ep_joiner: bool = False,
 ) -> None:
     if elastic_ep_backend == "mooncake":
         # Mooncake does not support `monitored_barrier`
         if not is_ep_joiner:
-            dist.barrier(group=get_parallel().tp_group.cpu_group)
+            dist.barrier(group=get_tp_group().cpu_group)
     else:
         # Handle the case where some ranks do not finish loading.
         try:
             dist.monitored_barrier(
-                group=get_parallel().tp_group.cpu_group,
+                group=get_tp_group().cpu_group,
                 timeout=datetime.timedelta(seconds=UNBALANCED_MODEL_LOADING_TIMEOUT_S),
                 wait_all_ranks=True,
             )

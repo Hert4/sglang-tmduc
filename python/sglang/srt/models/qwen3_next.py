@@ -1,5 +1,4 @@
 import enum
-import functools
 import logging
 from typing import Any, Iterable, Optional, Set, Tuple
 
@@ -13,26 +12,17 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkvzba_split_reshape_cat,
 )
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+from sglang.srt.distributed import get_pp_group
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
-from sglang.srt.layers.aux_hidden_states import (
-    AuxHiddenStateAccumulator,
-    AuxHiddenStateList,
-)
+from sglang.srt.layers.communicator import LayerCommunicator, LayerScatterModes
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
-from sglang.srt.layers.layer_boundary import (
-    append_stages,
-    declare_attn,
-    declare_ffn,
-)
-from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
-    LinearParallelGroup,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
@@ -59,15 +49,13 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.models.qwen2_moe import Qwen2MoeMLP, Qwen2MoeSparseMoeBlock
-from sglang.srt.runtime_context import get_parallel, get_stream
+from sglang.srt.runtime_context import get_forward, get_parallel, get_stream
 from sglang.srt.utils import (
     LazyValue,
     add_prefix,
     cpu_has_amx_support,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
-    is_gfx95_supported,
     is_hip,
     is_npu,
     make_layers,
@@ -80,30 +68,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_cpu = is_cpu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
-# The fused attention prologue is a gfx950-only aiter op; gate the arch here so
-# other HIP devices never take the fused path (and never pay a double qkv_proj).
-_use_fused_prologue = _use_aiter and is_gfx95_supported()
 _is_amx_available = cpu_has_amx_support()
-
-
-@functools.lru_cache(maxsize=1)
-def _fused_attention_prologue():
-    """Return the aiter fused-prologue ops, or None if this build lacks them.
-
-    Fails closed: a build whose aiter does not ship the op falls back to the
-    native prologue instead of raising ImportError.
-    """
-    if not _use_fused_prologue:
-        return None
-    try:
-        from aiter.ops.triton.attention.fused_attention_qk_norm_rope import (
-            fused_attention_qk_norm_rope,
-            fused_attention_qk_norm_rope_supported,
-        )
-    except ImportError:
-        return None
-    return fused_attention_qk_norm_rope, fused_attention_qk_norm_rope_supported
 
 
 if _is_npu:
@@ -159,7 +124,8 @@ class Qwen3GatedDeltaNet(nn.Module):
             output_size=self.conv_dim,
             bias=False,
             quant_config=None,
-            parallel_group="attn_tp",
+            tp_rank=self.attn_tp_rank,
+            tp_size=self.attn_tp_size,
             prefix=add_prefix("conv1d", prefix),
         )
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
@@ -171,7 +137,8 @@ class Qwen3GatedDeltaNet(nn.Module):
             value_dim=self.value_dim,
             quant_config=quant_config,
             prefix=add_prefix("in_proj_qkvz", prefix),
-            parallel_group="attn_tp",
+            tp_rank=self.attn_tp_rank,
+            tp_size=self.attn_tp_size,
         )
 
         self.in_proj_ba = MergedColumnParallelLinear(
@@ -180,7 +147,8 @@ class Qwen3GatedDeltaNet(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("in_proj_ba", prefix),
-            parallel_group="attn_tp",
+            tp_rank=self.attn_tp_rank,
+            tp_size=self.attn_tp_size,
         )
 
         # Override weight_loader for packed checkpoint format.
@@ -218,14 +186,8 @@ class Qwen3GatedDeltaNet(nn.Module):
             torch.zeros(self.num_v_heads // self.attn_tp_size, dtype=torch.float32)
         )
 
-        set_weight_attrs(
-            self.A_log,
-            {"weight_loader": sharded_weight_loader(0, parallel_group="attn_tp")},
-        )
-        set_weight_attrs(
-            self.dt_bias,
-            {"weight_loader": sharded_weight_loader(0, parallel_group="attn_tp")},
-        )
+        set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
+        set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
         self.norm = (
             RMSNormGated(
                 self.head_v_dim,
@@ -261,7 +223,8 @@ class Qwen3GatedDeltaNet(nn.Module):
             quant_config=quant_config,
             input_is_parallel=True,
             reduce_results=False,
-            parallel_group="attn_tp",
+            tp_rank=self.attn_tp_rank,
+            tp_size=self.attn_tp_size,
             prefix=add_prefix("out_proj", prefix),
         )
 
@@ -315,14 +278,9 @@ class Qwen3GatedDeltaNet(nn.Module):
                 # Fused checkpoint: weight is in packed (per-head-group)
                 # format. Do contiguous TP slice like ColumnParallelLinear.
                 output_dim = getattr(param, "output_dim", None)
-                group = module.tp_group
-                if (
-                    output_dim is not None
-                    and group is not None
-                    and group.world_size > 1
-                ):
+                if output_dim is not None and module.tp_size > 1:
                     shard_size = param.data.shape[output_dim]
-                    start_idx = group.rank_in_group * shard_size
+                    start_idx = module.tp_rank * shard_size
                     if (
                         _is_cpu and _is_amx_available
                     ) and start_idx + shard_size > loaded_weight.shape[output_dim]:
@@ -353,8 +311,8 @@ class Qwen3GatedDeltaNet(nn.Module):
         value_dim: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
-        *,
-        parallel_group: LinearParallelGroup = "tp",
+        tp_rank: Optional[int] = None,
+        tp_size: Optional[int] = None,
     ) -> MergedColumnParallelLinear:
         return MergedColumnParallelLinear(
             input_size=hidden_size,
@@ -362,7 +320,8 @@ class Qwen3GatedDeltaNet(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=prefix,
-            parallel_group=parallel_group,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
 
     def fix_query_key_value_ordering(
@@ -508,23 +467,45 @@ class Qwen3GatedDeltaNet(nn.Module):
 def _apply_qwen3_next_mlp(
     layer: nn.Module,
     hidden_states: torch.Tensor,
+    residual: Optional[torch.Tensor],
     forward_batch: ForwardBatch,
-) -> torch.Tensor:
-    hidden_states = layer.attn_boundary.finish(hidden_states, forward_batch)
-    hidden_states = layer.ffn_boundary.prepare(hidden_states, forward_batch)
-    if isinstance(layer.mlp, Qwen2MoeSparseMoeBlock):
-        hidden_states = layer.mlp(
-            hidden_states,
-            forward_batch=forward_batch,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    hidden_states, residual = layer.layer_communicator.prepare_mlp(
+        hidden_states, residual, forward_batch
+    )
+    mlp_reduce_scatter = layer.layer_communicator.should_use_reduce_scatter(
+        forward_batch
+    )
+    fuse_mlp_allreduce = (
+        layer.layer_communicator.should_fuse_mlp_allreduce_with_next_layer(
+            forward_batch
         )
-    else:
-        hidden_states = layer.mlp(hidden_states)
-    hidden_states = layer.ffn_boundary.finish(hidden_states, forward_batch)
+    )
 
-    return hidden_states
+    with get_forward().scoped(
+        fuse_mlp_allreduce=fuse_mlp_allreduce,
+        mlp_reduce_scatter=mlp_reduce_scatter,
+    ):
+        if isinstance(layer.mlp, Qwen2MoeSparseMoeBlock):
+            hidden_states = layer.mlp(
+                hidden_states,
+                forward_batch=forward_batch,
+            )
+        else:
+            hidden_states = layer.mlp(hidden_states)
+
+    if fuse_mlp_allreduce:
+        hidden_states._sglang_needs_allreduce_fusion = True
+    else:
+        hidden_states, residual = layer.layer_communicator.postprocess_layer(
+            hidden_states, residual, forward_batch
+        )
+
+    return hidden_states, residual
 
 
 class Qwen3HybridLinearDecoderLayer(nn.Module):
+
     def __init__(
         self,
         config: Qwen3NextConfig,
@@ -542,8 +523,17 @@ class Qwen3HybridLinearDecoderLayer(nn.Module):
 
         # Qwen3Next all layers are sparse and have no nextn now
         self.is_layer_sparse = True
+        is_previous_layer_sparse = True
         is_next_layer_sparse = True
         self.layer_id = layer_id
+
+        self.layer_scatter_modes = LayerScatterModes.init_new(
+            layer_id=layer_id,
+            num_layers=config.num_hidden_layers,
+            is_layer_sparse=self.is_layer_sparse,
+            is_previous_layer_sparse=is_previous_layer_sparse,
+            is_next_layer_sparse=is_next_layer_sparse,
+        )
 
         if self.is_layer_sparse:
             self.mlp = Qwen2MoeSparseMoeBlock(
@@ -555,7 +545,6 @@ class Qwen3HybridLinearDecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 support_shared_expert_fusion=True,
                 enable_cuda_shared_expert_fusion=True,
-                reduce_results=False,
             )
         else:
             self.mlp = Qwen2MoeMLP(
@@ -564,35 +553,34 @@ class Qwen3HybridLinearDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".linear_attn", "")),
-                reduce_results=False,
             )
         self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = GemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.attn_boundary, self.ffn_boundary = append_stages(
-            (declare_attn(), self.input_layernorm),
-            (
-                declare_ffn(
-                    sparse=self.is_layer_sparse,
-                    next_layer_sparse=is_next_layer_sparse,
-                ),
-                self.post_attention_layernorm,
-            ),
+        self.layer_communicator = LayerCommunicator(
+            layer_scatter_modes=self.layer_scatter_modes,
+            input_layernorm=self.input_layernorm,
+            post_attention_layernorm=self.post_attention_layernorm,
+            allow_reduce_scatter=True,
         )
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
+        residual: Optional[torch.Tensor],
+        captured_last_layer_outputs: Optional[list[torch.Tensor]] = None,
         **kwargs,
     ):
         forward_batch = kwargs.get("forward_batch", None)
 
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            capture_gathered=captured_last_layer_outputs,
+        hidden_states, residual = (
+            self.layer_communicator.prepare_attn_and_capture_last_layer_outputs(
+                hidden_states,
+                residual,
+                forward_batch,
+                captured_last_layer_outputs=captured_last_layer_outputs,
+            )
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -600,12 +588,15 @@ class Qwen3HybridLinearDecoderLayer(nn.Module):
                 hidden_states,
                 forward_batch,
             )
-        hidden_states = _apply_qwen3_next_mlp(self, hidden_states, forward_batch)
+        hidden_states, residual = _apply_qwen3_next_mlp(
+            self, hidden_states, residual, forward_batch
+        )
 
-        return hidden_states
+        return hidden_states, residual
 
 
 class Qwen3HybridAttentionDecoderLayer(nn.Module):
+
     def __init__(
         self,
         config: Qwen3NextConfig,
@@ -674,7 +665,8 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
                 and quant_config.get_name() != "modelopt_fp4"
                 else None
             ),
-            parallel_group="attn_tp",
+            tp_rank=self.attn_tp_rank,
+            tp_size=self.attn_tp_size,
             prefix=add_prefix("qkv_proj", prefix),
         )
 
@@ -684,7 +676,8 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
             bias=False,
             quant_config=quant_config,
             reduce_results=False,
-            parallel_group="attn_tp",
+            tp_rank=self.attn_tp_rank,
+            tp_size=self.attn_tp_size,
             prefix=add_prefix("o_proj", prefix),
         )
 
@@ -700,7 +693,16 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
 
         # Qwen3Next all layers are sparse and have no nextn now
         self.is_layer_sparse = True
+        is_previous_layer_sparse = True
         is_next_layer_sparse = True
+
+        self.layer_scatter_modes = LayerScatterModes.init_new(
+            layer_id=layer_id,
+            num_layers=config.num_hidden_layers,
+            is_layer_sparse=self.is_layer_sparse,
+            is_previous_layer_sparse=is_previous_layer_sparse,
+            is_next_layer_sparse=is_next_layer_sparse,
+        )
 
         if self.is_layer_sparse:
             self.mlp = Qwen2MoeSparseMoeBlock(
@@ -712,7 +714,6 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 support_shared_expert_fusion=True,
                 enable_cuda_shared_expert_fusion=True,
-                reduce_results=False,
             )
         else:
             self.mlp = Qwen2MoeMLP(
@@ -721,7 +722,6 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
-                reduce_results=False,
             )
         self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = GemmaRMSNorm(
@@ -731,15 +731,11 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
-        self.attn_boundary, self.ffn_boundary = append_stages(
-            (declare_attn(), self.input_layernorm),
-            (
-                declare_ffn(
-                    sparse=self.is_layer_sparse,
-                    next_layer_sparse=is_next_layer_sparse,
-                ),
-                self.post_attention_layernorm,
-            ),
+        self.layer_communicator = LayerCommunicator(
+            layer_scatter_modes=self.layer_scatter_modes,
+            input_layernorm=self.input_layernorm,
+            post_attention_layernorm=self.post_attention_layernorm,
+            allow_reduce_scatter=True,
         )
 
         self.alt_stream = alt_stream
@@ -765,31 +761,6 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
         q = q_by_head.view(q.shape)
         k = k_by_head.view(k.shape)
         return q, k
-
-    def forward_prepare_fused(self, positions, hidden_states):
-        # gfx950 single-launch prologue: [Q||gate] split + Q/K GemmaRMSNorm +
-        # partial RoPE. Returns None when unavailable or unsupported so the
-        # caller falls back to the native prologue.
-        ops = _fused_attention_prologue()
-        if ops is None:
-            return None
-        fused_prologue, prologue_supported = ops
-        qkv, _ = self.qkv_proj(hidden_states)
-        cos_sin_cache = self.rotary_emb.cos_sin_cache
-        ok, _ = prologue_supported(
-            qkv, self.q_norm.weight, self.k_norm.weight, positions, cos_sin_cache
-        )
-        if not ok:
-            return None
-        query, gate, key, value = fused_prologue(
-            qkv, self.q_norm.weight, self.k_norm.weight, positions, cos_sin_cache
-        )
-        return (
-            query.reshape(-1, self.q_size),
-            key.reshape(-1, self.kv_size),
-            value.reshape(-1, self.kv_size),
-            gate.reshape(-1, self.q_size),
-        )
 
     def forward_prepare_native(self, positions, hidden_states):
         qkv, _ = self.qkv_proj(hidden_states)
@@ -837,12 +808,7 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         """Full attention forward pass."""
-        fused = None
-        if _use_fused_prologue and self.attn_output_gate:
-            fused = self.forward_prepare_fused(positions, hidden_states)
-        if fused is not None:
-            q, k, v, gate = fused
-        elif (
+        if (
             not _is_npu
             or forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
             or not self.attn_output_gate
@@ -862,11 +828,11 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
 
         if self.attn_output_gate:
             if _is_hip:
-                from sglang.kernels.ops.elementwise.elementwise import (
-                    fused_sigmoid_mul,
+                from sglang.kernels.ops.moe.triton_sigmoid_gate_mul import (
+                    sigmoid_gate_mul,
                 )
 
-                attn_output = fused_sigmoid_mul(attn_output, gate)
+                attn_output = sigmoid_gate_mul(attn_output, gate)
             else:
                 gate = torch.sigmoid(gate)
                 attn_output = attn_output * gate
@@ -878,14 +844,18 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
-        captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
+        captured_last_layer_outputs: Optional[list[torch.Tensor]] = None,
         **kwargs: Any,
     ):
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            capture_gathered=captured_last_layer_outputs,
+        hidden_states, residual = (
+            self.layer_communicator.prepare_attn_and_capture_last_layer_outputs(
+                hidden_states,
+                residual,
+                forward_batch,
+                captured_last_layer_outputs=captured_last_layer_outputs,
+            )
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -895,9 +865,11 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
                 forward_batch=forward_batch,
             )
 
-        hidden_states = _apply_qwen3_next_mlp(self, hidden_states, forward_batch)
+        hidden_states, residual = _apply_qwen3_next_mlp(
+            self, hidden_states, residual, forward_batch
+        )
 
-        return hidden_states
+        return hidden_states, residual
 
 
 ALL_DECODER_LAYER_TYPES = {
@@ -978,26 +950,29 @@ class Qwen3NextModel(nn.Module):
         else:
             hidden_states = self.embed_tokens(input_ids)
 
-        residual_batch.start(forward_batch)
-        aux_hidden_states = AuxHiddenStateList()
+        residual = None
+        aux_hidden_states = []
         for i in range(len(self.layers)):
             layer = self.layers[i]
             with get_global_expert_distribution_recorder().with_current_layer(i):
-                hidden_states = layer(
+                hidden_states, residual = layer(
                     layer_id=i,
                     positions=positions,
                     hidden_states=hidden_states,
+                    residual=residual,
                     forward_batch=forward_batch,
-                    captured_last_layer_outputs=aux_hidden_states
-                    if getattr(layer, "_is_layer_to_capture", False)
-                    else None,
+                    captured_last_layer_outputs=(
+                        aux_hidden_states
+                        if getattr(layer, "_is_layer_to_capture", False)
+                        else None
+                    ),
                 )
 
-        hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
         if not forward_batch.forward_mode.is_idle():
-            hidden_states = residual_batch.final_norm(
-                hidden_states, forward_batch, self.norm
-            )
+            if residual is None:
+                hidden_states = self.norm(hidden_states)
+            else:
+                hidden_states, _ = self.norm(hidden_states, residual)
 
         if len(aux_hidden_states) == 0:
             return hidden_states
@@ -1032,7 +1007,7 @@ class Qwen3NextForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self.pp_group = get_parallel().pp_group
+        self.pp_group = get_pp_group()
         assert self.pp_group.is_first_rank and self.pp_group.is_last_rank
 
         # The quant config's packed_modules_mapping may be None if it wasn't
@@ -1170,7 +1145,9 @@ class Qwen3NextForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
         for name, loaded_weight in weights:
+
             if is_mtp:
+
                 if "mtp" not in name:
                     continue
 
@@ -1263,9 +1240,9 @@ class Qwen3NextForCausalLM(nn.Module):
                     #     continue
 
                     if name.endswith("_scale") and name not in params_dict:
-                        assert abs(loaded_weight.item() - 1.0) < 1e-6, (
-                            f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
-                        )
+                        assert (
+                            abs(loaded_weight.item() - 1.0) < 1e-6
+                        ), f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
                         continue
                     param = params_dict[name]
                     weight_loader = getattr(

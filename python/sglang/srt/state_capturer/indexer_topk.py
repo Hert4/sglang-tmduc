@@ -56,12 +56,6 @@ def set_global_indexer_capturer(capturer: Optional[IndexerTopkCapturer]):
     get_resources().indexer_capturer = capturer
 
 
-def destroy_global_indexer_capturer():
-    if (capturer := get_resources().indexer_capturer) is not None:
-        capturer.destroy()
-    get_resources().indexer_capturer = None
-
-
 def maybe_capture_indexer_topk(
     layer_id: int, topk_indices: Optional[torch.Tensor]
 ) -> Optional[torch.Tensor]:
@@ -97,11 +91,12 @@ def create_indexer_capturer(
 ) -> Optional[IndexerTopkCapturer]:
 
     enable = get_exec().features.enable_return_indexer_topk
-    # Producer wiring is CUDA/NPU-only; other backends
-    # would create a capturer but never feed it.
-    if enable and device != "cuda" and device != "npu":
+    # Producer wiring is CUDA-only (Indexer.forward_cuda + MLA skip_topk
+    # path); other backends would create a capturer but never feed it.
+    if enable and device != "cuda":
         logger.warning(
-            "indexer-topk capture is not wired for %s backend. Disabling capturer.",
+            "indexer-topk capture is CUDA-only; %s backend not yet wired. "
+            "Disabling capturer.",
             device,
         )
         return None
@@ -129,13 +124,8 @@ def _create_indexer_capturer_raw(
 ) -> Optional[IndexerTopkCapturer]:
     if not enable:
         return None
-    if num_indexer_layers <= 0:
+    if num_indexer_layers == 0:
         logger.warning("No indexer layers found, IndexerTopkCapturer disabled")
-        return None
-    if index_topk <= 0:
-        logger.warning(
-            "Invalid index_topk=%s, IndexerTopkCapturer disabled", index_topk
-        )
         return None
     return IndexerTopkCapturer(
         num_tokens=num_tokens,

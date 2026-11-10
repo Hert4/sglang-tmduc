@@ -1,5 +1,6 @@
 import unittest
 
+from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.unified_radix_cache_kit import UnifiedRadixTreeTestMixin
 from sglang.test.kl_multiturn_utils import get_input_ids
@@ -8,10 +9,9 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
-    terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=224, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=950, stage="extra-b", runner_config="4-gpu-h100")
 
 QWEN3_32B_MODEL = "Qwen/Qwen3-32B"
 
@@ -39,9 +39,7 @@ class TestUnifiedQwen3HiCacheCP(UnifiedRadixTreeTestMixin, CustomTestCase):
                 "4",
                 "--attn-cp-size",
                 "2",
-                "--enable-prefill-cp",
-                "--cp-strategy",
-                "zigzag",
+                "--enable-prefill-context-parallel",
                 "--mem-fraction-static",
                 "0.8",
                 "--cuda-graph-max-bs-decode",
@@ -50,7 +48,7 @@ class TestUnifiedQwen3HiCacheCP(UnifiedRadixTreeTestMixin, CustomTestCase):
                 str(cls.max_running_requests),
                 "--max-total-tokens",
                 "14000",  # loadback trigger
-                "--cuda-graph-backend-prefill=disabled",
+                "--disable-piecewise-cuda-graph",
                 "--model-loader-extra-config",
                 '{"enable_multithread_load": true, "num_threads": 64}',
                 "--enable-hierarchical-cache",
@@ -63,15 +61,13 @@ class TestUnifiedQwen3HiCacheCP(UnifiedRadixTreeTestMixin, CustomTestCase):
                 "--hicache-mem-layout",
                 cls.hicache_mem_layout,
             ],
-            env={
-                "SGLANG_ENABLE_RANK_CONSENSUS_CHECKER": "1",
-            },
+            env={"SGLANG_ENABLE_UNIFIED_RADIX_TREE": "1"},
         )
         cls.input_ids = get_input_ids(cls.model, num_samples=18)
 
     @classmethod
     def tearDownClass(cls):
-        terminate_and_kill_process_tree(cls.process, wait_timeout=60)
+        kill_process_tree(cls.process.pid)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,13 @@
 import asyncio
 import json
 import math
-from typing import List, Tuple, Union
+from typing import List, Union
 
 import numpy as np
 import torch
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
-from sglang.srt.managers.schedule_batch import Modality, MultimodalProcessorOutput
+from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
 from sglang.srt.multimodal.processors.base_processor import (
@@ -16,7 +16,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
-from sglang.srt.utils import GLM_MEDIA_CONFIG_KEYS, print_warning_once
+from sglang.srt.utils import GLM_MEDIA_CONFIG_KEYS
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 try:
@@ -34,7 +34,6 @@ GLM_VIDEO_DEFAULT_MAX_FRAMES = 2048
 GLM_VIDEO_PATCH_SIZE = 14
 GLM_VIDEO_MERGE_SIZE = 2
 GLM_VIDEO_PATCH_EXPAND_FACTOR = 4
-GLM_VIDEO_FRAME_PIXELS_PER_TOKEN = (GLM_VIDEO_PATCH_SIZE * GLM_VIDEO_MERGE_SIZE) ** 2
 
 
 def _glm_video_metadata(total_num_frames, fps, duration, frames_indices):
@@ -117,8 +116,6 @@ def glm_processor_video_config(processor):
         for key in GLM_MEDIA_CONFIG_KEYS
         if (value := getattr(processor, key, None)) is not None
     }
-    if (max_duration := getattr(processor, "max_duration", None) or 0) > 0:
-        config["_max_duration"] = max_duration
     budget = _glm_processor_resize_budget(processor)
     if budget is not None:
         config["_presize_budget"] = budget
@@ -158,94 +155,9 @@ def _glm_effective_presize_budget(video_config, effective_max_image_tokens):
     return config
 
 
-def _glm_video_budget_ceiling(defaults, key):
-    if defaults.get(key) is not None:
-        return defaults[key]
-    if key == "fps":
-        return GLM_VIDEO_DEFAULT_FPS
-    if key == "max_frames":
-        # HF samplers without max_frames (GLM-4.1V/4.6V) stop at max_duration * fps.
-        if max_duration := defaults.get("_max_duration"):
-            return int(max_duration * defaults.get("fps", GLM_VIDEO_DEFAULT_FPS))
-        return GLM_VIDEO_DEFAULT_MAX_FRAMES
-    return None
-
-
-def _clamp_glm_video_request_config(defaults, request):
-    """Let request knobs lower the deployment budget, never raise it.
-
-    Omitted keys stay unset so an injected max_frames does not bypass the HF sampler.
-    """
-    merged = {**defaults, **request}
-    if defaults.get("max_tokens_per_frame") is not None:
-        merged["_server_max_tokens_per_frame"] = True
-    for key in GLM_MEDIA_CONFIG_KEYS:
-        if key not in request:
-            continue
-        number = float if key == "fps" else int
-        try:
-            value = number(request[key])
-            valid = value > 0 and (number is int or math.isfinite(value))
-        except (TypeError, ValueError, OverflowError):
-            valid = False
-        if not valid:
-            raise ValueError(f"GLM video {key} must be a positive finite number")
-        ceiling = _glm_video_budget_ceiling(defaults, key)
-        if ceiling is not None and value > number(ceiling):
-            print_warning_once(
-                f"GLM video request {key} is clamped to the deployment limit "
-                f"{ceiling}; raise it with --mm-process-config."
-            )
-            value = number(ceiling)
-        merged[key] = value
-    return merged
-
-
-def _glm_video_config_for_decode(video_config, frame_count):
-    """Drop a request per-frame cap whose total pixels exceed the shared presize budget.
-
-    ``frame_count`` is the full clip, not a DP shard. A server-configured cap stays.
-    """
-    config = dict(video_config or {})
-    cap = config.get("max_tokens_per_frame")
-    budget = config.get("_presize_budget")
-    if cap is None or not budget or config.get("_server_max_tokens_per_frame"):
-        return config
-    # Per-frame resize counts 28x28 px per token; presize max_pixels spans all frames.
-    frame_pixels = int(cap) * GLM_VIDEO_FRAME_PIXELS_PER_TOKEN
-    if frame_pixels * int(frame_count) > budget["max_pixels"]:
-        config.pop("max_tokens_per_frame", None)
-    return config
-
-
 def _merge_glm_video_configs(default_config, item_configs):
     defaults = dict(default_config or {})
-    return [
-        _clamp_glm_video_request_config(defaults, dict(config or {}))
-        for config in item_configs
-    ]
-
-
-def _hf_sample_frame_indices(
-    video_processor, total_frames, fps, duration, video_config
-):
-    """Sample indices with the model's own HF processor so behavior tracks the pinned transformers."""
-    if video_config.get("max_frames") is not None:
-        return None
-    sample_frames = getattr(video_processor, "sample_frames", None)
-    if sample_frames is None:
-        return None
-    try:
-        from transformers.video_utils import VideoMetadata
-    except ImportError:
-        return None
-    metadata = VideoMetadata(
-        total_num_frames=int(total_frames),
-        fps=float(fps),
-        duration=float(duration),
-    )
-    indices = sample_frames(metadata, fps=video_config.get("fps"))
-    return [int(index) for index in indices]
+    return [{**defaults, **dict(config or {})} for config in item_configs]
 
 
 def glm_sample_frame_indices(
@@ -256,7 +168,7 @@ def glm_sample_frame_indices(
     target_fps=None,
     max_frame_count=None,
 ):
-    """Fallback sampler for processors without sample_frames or when max_frames is requested."""
+    """Mirror HF's sequential sampler so EPD stays byte-identical, then preserve temporal pairs."""
     if total_frames <= 0:
         return []
     target_fps = GLM_VIDEO_DEFAULT_FPS if target_fps is None else float(target_fps)
@@ -316,7 +228,7 @@ def _resize_frames_to_max_tokens(frames, max_tokens_per_frame):
         frames = torch.from_numpy(np.asarray(frames))
     nchw = frames.permute(0, 3, 1, 2)
     _, _, height, width = nchw.shape
-    pixels_per_token = GLM_VIDEO_FRAME_PIXELS_PER_TOKEN
+    pixels_per_token = (GLM_VIDEO_PATCH_SIZE * GLM_VIDEO_MERGE_SIZE) ** 2
     factor = GLM_VIDEO_PATCH_SIZE * GLM_VIDEO_MERGE_SIZE * GLM_VIDEO_PATCH_EXPAND_FACTOR
     max_pixels = max(
         int(max_tokens_per_frame) * pixels_per_token,
@@ -454,14 +366,11 @@ def _pre_resize_frames_for_processor(
     return nchw.permute(0, 2, 3, 1).contiguous()
 
 
-def glm_decode_frames_at(vr, indices, video_config=None, budget_frame_count=None):
-    """Decode ``indices`` and resize under the shared token budget."""
+def glm_decode_frames_at(vr, indices, video_config=None):
     indices = list(indices)
     if not indices:
         return None
-    if budget_frame_count is None:
-        budget_frame_count = len(indices)
-    video_config = _glm_video_config_for_decode(video_config, budget_frame_count)
+    video_config = video_config or {}
     if hasattr(vr, "get_frames_as_tensor"):
         frames = vr.get_frames_as_tensor(indices)
     else:
@@ -474,33 +383,19 @@ def glm_decode_frames_at(vr, indices, video_config=None, budget_frame_count=None
     return frames
 
 
-def glm_sample_and_decode_sync(vr, video_config=None, video_processor=None):
+def glm_sample_and_decode_sync(vr, video_config=None):
     video_config = video_config or {}
     fps = vr.avg_fps
-    if not fps or fps <= 0:
-        raise ValueError(f"Cannot determine video fps (avg_fps={fps!r})")
-    duration = len(vr) / fps
-    indices = _hf_sample_frame_indices(
-        video_processor, len(vr), fps, duration, video_config
+    duration = len(vr) / fps if fps else 0
+    indices = glm_sample_frame_indices(
+        len(vr),
+        fps,
+        duration,
+        target_fps=video_config.get("fps"),
+        max_frame_count=video_config.get("max_frames"),
     )
-    if indices is None:
-        indices = glm_sample_frame_indices(
-            len(vr),
-            fps,
-            duration,
-            target_fps=video_config.get("fps"),
-            max_frame_count=video_config.get("max_frames"),
-        )
-    if not indices:
-        raise ValueError("Video frame sampling produced no frames")
     frames = glm_decode_frames_at(vr, indices, video_config)
     return frames, _glm_video_metadata(len(vr), fps, duration, indices)
-
-
-def _passthrough_video_metadata(video, video_config):
-    num_frames = video.shape[0] if hasattr(video, "shape") else len(video)
-    fps = float(video_config.get("fps") or GLM_VIDEO_DEFAULT_FPS)
-    return _glm_video_metadata(num_frames, fps, num_frames / fps, range(num_frames))
 
 
 class Glm4vImageProcessor(SGLangBaseProcessor):
@@ -550,37 +445,6 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             # Note: For GLM4v videos, it uses the video token before tokenization but uses image token after tokenization
             video_token_id=self.IM_TOKEN_ID,
         ).build(_processor)
-
-    def get_mm_item_offsets(
-        self,
-        input_ids: torch.Tensor,
-        mm_tokens: MultimodalSpecialTokens,
-        modality: Modality,
-    ) -> List[Tuple[int, int]]:
-        """Disambiguate image and video spans sharing ``IM_TOKEN_ID``."""
-        if (
-            modality not in (Modality.IMAGE, Modality.VIDEO)
-            or mm_tokens.image_token_id != mm_tokens.video_token_id
-        ):
-            return super().get_mm_item_offsets(input_ids, mm_tokens, modality)
-
-        all_offsets = self.get_mm_items_offset(input_ids, self.IM_TOKEN_ID)
-        video_ranges = self.get_mm_items_offset_by_pair(
-            input_ids,
-            self.VIDEO_START_TOKEN_ID,
-            self.VIDEO_END_TOKEN_ID,
-        )
-
-        def is_video_offset(offset: Tuple[int, int]) -> bool:
-            start, end = offset
-            return any(
-                video_start <= start and end <= video_end
-                for video_start, video_end in video_ranges
-            )
-
-        if modality == Modality.VIDEO:
-            return [offset for offset in all_offsets if is_video_offset(offset)]
-        return [offset for offset in all_offsets if not is_video_offset(offset)]
 
     def compute_mrope_positions(self, input_ids, mm_items):
         image_grid_thw = None
@@ -650,7 +514,6 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                             glm_sample_and_decode_sync,
                             video,
                             video_config,
-                            video_processor,
                         )
                     )
                 elif isinstance(video, list) and (
@@ -662,23 +525,13 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                         )
                     )
                 else:
-                    decode_tasks.append(
-                        asyncio.sleep(
-                            0,
-                            result=(
-                                video,
-                                _passthrough_video_metadata(video, video_config),
-                            ),
-                        )
-                    )
+                    decode_tasks.append(asyncio.sleep(0, result=(video, None)))
 
-            try:
-                videos_processed = await asyncio.gather(*decode_tasks)
-            finally:
-                for video in base_output.videos:
-                    close = getattr(video, "close", None)
-                    if callable(close):
-                        close()
+            videos_processed = await asyncio.gather(*decode_tasks)
+            for video in base_output.videos:
+                close = getattr(video, "close", None)
+                if callable(close):
+                    close()
             base_output.videos, metadata = map(list, zip(*videos_processed))
             if metadata and all(item is not None for item in metadata):
                 video_metadata = metadata

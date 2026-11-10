@@ -9,7 +9,6 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=3600, suite="base-c-test-acc-2-npu-a3")
-register_npu_ci(est_time=1300, suite="nightly-acc-2-npu-a3", nightly=True)
 
 MODEL_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
@@ -38,7 +37,7 @@ MODEL_OTHER_ARGS = [
     4096,
     "--max-prefill-tokens",
     16384,
-    "--cuda-graph-bs-decode",
+    "--cuda-graph-bs",
     1,
     2,
     4,

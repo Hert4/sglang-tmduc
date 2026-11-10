@@ -21,7 +21,7 @@ _MOCK_MODEL_SERVER_ARGS_NO_CANARY: list[str] = [
     "dummy",
     "--sampling-backend",
     "token_oracle",
-    "--cuda-graph-backend-prefill=disabled",
+    "--disable-piecewise-cuda-graph",
 ]
 
 

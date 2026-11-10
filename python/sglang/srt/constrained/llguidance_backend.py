@@ -28,7 +28,6 @@ from llguidance.torch import (
     fill_next_token_bitmask_par,
     fill_next_token_bitmask_par_with_draft_tokens,
 )
-from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.constrained.base_grammar_backend import (
     BaseGrammarBackend,
@@ -96,23 +95,8 @@ def _normalize_eos_token_ids(
     return list(eos_token_ids)
 
 
-def _create_llguidance_tokenizer(
-    tokenizer,
-    n_vocab: Optional[int],
-    eos_token: Optional[Union[int, List[int]]],
-) -> LLTokenizer:
-    if isinstance(tokenizer, PreTrainedTokenizerFast):
-        backend_tokenizer = tokenizer.backend_tokenizer
-        if backend_tokenizer.padding is None and backend_tokenizer.truncation is None:
-            return LLTokenizer(
-                backend_tokenizer.to_str(),
-                n_vocab=n_vocab,
-                eos_token=(tokenizer.eos_token_id if eos_token is None else eos_token),
-            )
-    return from_tokenizer(tokenizer, n_vocab, eos_token=eos_token)
-
-
 class GuidanceGrammar(BaseGrammarObject):
+
     def __init__(
         self,
         llguidance_tokenizer: LLTokenizer,
@@ -193,12 +177,7 @@ class GuidanceGrammar(BaseGrammarObject):
 
     @staticmethod
     def apply_vocab_mask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
-        if logits.device.type == "npu":
-            import sgl_kernel_npu  # noqa: F401
-
-            torch.ops.npu.apply_token_bitmask(logits, vocab_mask)
-        else:
-            apply_token_bitmask_inplace(logits, vocab_mask)
+        apply_token_bitmask_inplace(logits, vocab_mask)
 
     def copy(self):
         # Cache templates are pristine, so cloning their matcher creates a fresh
@@ -230,6 +209,7 @@ class GuidanceGrammar(BaseGrammarObject):
 
 
 class GuidanceBackend(BaseGrammarBackend):
+
     def __init__(
         self,
         tokenizer,
@@ -243,7 +223,7 @@ class GuidanceBackend(BaseGrammarBackend):
         self.tokenizer = tokenizer
         self.any_whitespace = any_whitespace
         self.whitespace_pattern = whitespace_pattern
-        self.llguidance_tokenizer = _create_llguidance_tokenizer(
+        self.llguidance_tokenizer = from_tokenizer(
             self.tokenizer,
             n_vocab,
             eos_token=_normalize_eos_token_ids(eos_token_ids),

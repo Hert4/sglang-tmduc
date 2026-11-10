@@ -43,9 +43,6 @@ class CFGPolicy:
     """
 
     branches: list[CFGBranch] = field(default_factory=list)
-    # Gather predictions before combining when a model needs the same bf16
-    # rounding as serial CFG. The default retains legacy WAN all-reduce outputs.
-    parallel_uses_serial_arithmetic: bool = False
 
     def build(
         self,
@@ -86,7 +83,7 @@ class CFGPolicy:
             return predictions[0]
         pos_t = _wrap(predictions[0])
         neg_t = _wrap(predictions[1])
-        if cfg_parallel and not self.parallel_uses_serial_arithmetic:
+        if cfg_parallel:
             # Match the old CFG-parallel calculation: multiply the positive
             # prediction by cfg_scale and the negative prediction by
             # (1 - cfg_scale) before adding them. The serial CFG formula is
@@ -141,14 +138,12 @@ def _apply_cfg_normalization(
 ) -> torch.Tensor:
     cond_f = noise_pred_cond.float()
     pred_f = noise_pred.float()
-    dims = list(range(1, noise_pred.ndim))
-    ori_norm = torch.linalg.vector_norm(cond_f, dim=dims, keepdim=True)
-    new_norm = torch.linalg.vector_norm(pred_f, dim=dims, keepdim=True)
+    ori_norm = torch.linalg.vector_norm(cond_f)
+    new_norm = torch.linalg.vector_norm(pred_f)
     max_norm = ori_norm * cfg_normalization
-    scale = torch.where(
-        new_norm > max_norm, max_norm / new_norm, torch.ones_like(new_norm)
-    )
-    return (noise_pred * scale).to(noise_pred.dtype)
+    if new_norm > max_norm:
+        noise_pred = noise_pred * (max_norm / new_norm)
+    return noise_pred
 
 
 def _rescale_noise_cfg(

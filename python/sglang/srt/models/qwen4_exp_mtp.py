@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.distributed import get_pp_group
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.layernorm import GemmaRMSNorm
@@ -47,13 +48,11 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         quant_config = _mtp_quant_config(quant_config)
 
         self.config = config
+        self.tp_size = get_parallel().tp_size
         self.quant_config = quant_config
-        self.pp_group = get_parallel().pp_group
+        self.pp_group = get_pp_group()
         self.hidden_size = config.hidden_size
         self.hc_count = config.hc_count
-        # The draft passes the fused HC stream in the inputs_embeds position.
-        # Register the replay slot at HC width, not the token embedding width.
-        self.input_embeds_hidden_size = self.hidden_size * self.hc_count
         self._mtp_input_fusion = self._init_mtp_input_fusion(config)
 
         self.model = Qwen4ExpModel(
@@ -168,16 +167,12 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         if hc_hidden_states is None:
             return
 
-        # The EAGLE v2 future map holds one hidden state per request;
-        # reduce a token-shaped draft-extend HC tensor to its last token per request.
-        if forward_batch.forward_mode.is_draft_extend_v2():
-            # Mirror LogitsProcessor: the graph path selects rows via
-            # spec_info.select_index and the worker no longer re-indexes them.
-            select_index = forward_batch.spec_info.select_index
-            if select_index is not None:
-                hc_hidden_states = hc_hidden_states[select_index]
-        elif (
-            forward_batch.extend_seq_lens is not None
+        # EAGLE v2 stores one hidden state per request in the future map.
+        # When draft extend emits a token-shaped HC tensor, keep only the
+        # last token per request so the overlap cache sees [bs, hidden].
+        if (
+            not forward_batch.forward_mode.is_draft_extend_v2()
+            and forward_batch.extend_seq_lens is not None
             and hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]
         ):
             last_index = (

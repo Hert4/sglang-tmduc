@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
@@ -15,22 +14,8 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     rotate_activation,
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
-from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
-    DSAPagedMQALogitsBackend,
-)
-from sglang.srt.layers.attention.dsa.utils import (
-    aiter_can_use_preshuffle_paged_mqa,
-    dsa_use_prefill_cp,
-)
-from sglang.srt.layers.attention.mqa_logits_utils import (
-    MQA_LOGITS_MAX_BYTES_ROCM,
-    mqa_logits_budget_bytes,
-    mqa_logits_row_bytes,
-    mqa_logits_rows_per_chunk,
-    mqa_logits_should_chunk,
-)
 from sglang.srt.layers.layernorm import LayerNorm
-from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
+from sglang.srt.layers.utils import MultiPlatformOp
 from sglang.srt.utils import add_prefix, ceil_align, is_cuda, is_hip, is_npu
 
 if is_cuda():
@@ -40,16 +25,20 @@ if is_cuda():
         deep_gemm = e
 
 if is_npu():
-    try:
-        import custom_ops  # noqa: F401
-    except ImportError:
-        pass
+    import custom_ops  # noqa: F401
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa.utils import (
+    cp_zigzag_full_plan_rows,
+    dsa_use_prefill_cp,
+    is_dsa_enable_prefill_cp,
+    is_dsa_prefill_cp_in_seq_split,
+)
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
+from sglang.srt.layers.utils.cp_utils import cp_all_gather_rerange_output
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
@@ -57,80 +46,10 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
-    is_in_breakable_cuda_graph,
-)
-from sglang.srt.model_executor.runner_utils import capture_mode
-from sglang.srt.runtime_context import get_device, get_exec
-
-logger = logging.getLogger(__name__)
+from sglang.srt.runtime_context import get_device, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
-
-
-def _should_fuse_kpool_topk(metadata: BaseIndexerMetadata) -> bool:
-    return envs.SGLANG_DSA_FUSE_TOPK.get() and not getattr(
-        metadata, "force_unfused_topk", False
-    )
-
-
-def _topk_v2_plan_for(
-    *, owned_plan: Optional[torch.Tensor], pool_lens: torch.Tensor
-) -> Optional[torch.Tensor]:
-    if owned_plan is not None and owned_plan.shape[0] == pool_lens.shape[0] + 1:
-        return owned_plan
-    return None
-
-
-def _slice_rows(
-    *, tensor: Optional[torch.Tensor], rows: slice
-) -> Optional[torch.Tensor]:
-    return None if tensor is None else tensor[rows]
-
-
-def _mqa_logits_row_chunks(
-    *, num_rows: int, num_cols: int, device: torch.device
-) -> Tuple[slice, ...]:
-    # Real capture records a fixed launch count; breakable-graph replay also sets
-    # get_is_capture_mode(), but its eager breaks run here and need the budget.
-    if capture_mode.is_capture_mode or torch.cuda.is_current_stream_capturing():
-        return (slice(0, num_rows),)
-    device_index = device.index
-    assert device_index is not None, "q_fp8 must be on an indexed CUDA device"
-    # The logits kernel (DeepGEMM, or AITER on ROCm) allocates them outside every
-    # pool sized by mem_fraction_static, so only the free-memory budget bounds them.
-    need_chunk, budget_bytes = mqa_logits_should_chunk(
-        num_rows=num_rows,
-        num_cols=num_cols,
-        get_budget_bytes=lambda: mqa_logits_budget_bytes(
-            device_index=device_index, allow_sync=True
-        ),
-        rocm=is_hip(),
-    )
-    rows_per_chunk = (
-        mqa_logits_rows_per_chunk(
-            num_rows=num_rows,
-            row_bytes=mqa_logits_row_bytes(num_cols),
-            budget_bytes=budget_bytes,
-        )
-        if need_chunk
-        else None
-    )
-    if rows_per_chunk is None:
-        return (slice(0, num_rows),)
-    logger.debug(
-        "kpool indexer chunks %d query rows x %d pooled cols into %d-row "
-        "chunks (logits budget %d bytes)",
-        num_rows,
-        num_cols,
-        rows_per_chunk,
-        budget_bytes,
-    )
-    return tuple(
-        slice(start, min(start + rows_per_chunk, num_rows))
-        for start in range(0, num_rows, rows_per_chunk)
-    )
 
 
 class IndexerKPool(MultiPlatformOp):
@@ -165,6 +84,8 @@ class IndexerKPool(MultiPlatformOp):
         self.layer_id = layer_id
         self.alt_stream = alt_stream
         self.compress_gate_stream = None
+        self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
+        self.cp_size = get_parallel().attn_cp_size if self.dsa_enable_prefill_cp else 1
         self.skip_rope = skip_rope
 
         self.index_kpool = config.index_kpool
@@ -181,14 +102,9 @@ class IndexerKPool(MultiPlatformOp):
             f"index_topk ({self.index_topk}) must be divisible by "
             f"index_kpool ({self.index_kpool})"
         )
-        assert 64 % self.index_kpool == 0, (
-            f"index_kpool ({self.index_kpool}) must divide page_size (64)"
-        )
-
-        # resolve() pins ROCm to AITER and lets --dsa-paged-mqa-logits-backend reach this path
-        self.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.resolve(
-            get_exec().kernel.dsa_paged_mqa_logits_backend
-        )
+        assert (
+            64 % self.index_kpool == 0
+        ), f"index_kpool ({self.index_kpool}) must divide page_size (64)"
 
         self.index_kpool_compress_ape = nn.Parameter(
             torch.zeros(self.index_kpool, self.head_dim, dtype=torch.float32)
@@ -250,35 +166,34 @@ class IndexerKPool(MultiPlatformOp):
         weights = weights.unsqueeze(-1) * q_scale * self.softmax_scale
         return weights
 
-    @torch.compile(dynamic=True)
-    def _project_and_scale_head_gates(self, x: torch.Tensor) -> torch.Tensor:
-        weights, _ = self.weights_proj(x.float())
-        return weights * self.n_heads**-0.5
-
-    @torch.compile(dynamic=True)
-    def _apply_q_scale_and_softmax_scale(
-        self, weights: torch.Tensor, q_scale: torch.Tensor
-    ) -> torch.Tensor:
-        return weights.unsqueeze(-1) * q_scale * self.softmax_scale
-
-    def _resolve_head_gate_weights(self, x, q_scale, head_weights):
-        if head_weights is not None:
-            return self._apply_q_scale_and_softmax_scale(head_weights, q_scale)
-        return self._get_logits_head_gate(x, q_scale)
-
-    def _can_overlap_prefill(
-        self,
+    @staticmethod
+    def _cp_gather_concat(
+        tensors: List[torch.Tensor],
+        cp_size: int,
         forward_batch: ForwardBatch,
-        return_indices: bool,
-    ) -> bool:
-        return (
-            self.alt_stream is not None
-            and return_indices
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and not get_is_capture_mode()
-            and not is_in_breakable_cuda_graph()
-            and not dsa_use_prefill_cp(forward_batch)
+    ) -> List[torch.Tensor]:
+        if not tensors:
+            return []
+        n_local = tensors[0].shape[0]
+        flats = []
+        feature_sizes = []
+        tails = []
+        for tensor in tensors:
+            assert tensor.shape[0] == n_local
+            assert tensor.dtype == tensors[0].dtype
+            tails.append(tensor.shape[1:])
+            flat = tensor.reshape(n_local, -1).contiguous()
+            feature_sizes.append(flat.shape[1])
+            flats.append(flat)
+        combined = flats[0] if len(flats) == 1 else torch.cat(flats, dim=1)
+        gathered = cp_all_gather_rerange_output(
+            combined,
+            cp_size,
+            forward_batch,
+            torch.cuda.current_stream(),
         )
+        parts = torch.split(gathered, feature_sizes, dim=1)
+        return [part.reshape(part.shape[0], *tail) for part, tail in zip(parts, tails)]
 
     @staticmethod
     def _get_index_k_read_buffer(pool, layer_id: int) -> torch.Tensor:
@@ -317,6 +232,10 @@ class IndexerKPool(MultiPlatformOp):
         pool = get_token_to_kv_pool()
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
             pool.invalidate_index_buffer_for_layer(layer_id)
+        if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
+            if not return_compressed:
+                return None
+            write_cache = False
 
         buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
         return kpool_softmax_rotate_write_cache(
@@ -361,6 +280,8 @@ class IndexerKPool(MultiPlatformOp):
         pool = get_token_to_kv_pool()
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
             pool.invalidate_index_buffer_for_layer(layer_id)
+        if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
+            return
 
         pool.kpool_decode_update_index_cache(
             layer_id=layer_id,
@@ -396,6 +317,7 @@ class IndexerKPool(MultiPlatformOp):
             import os
 
             from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+                all_gather_and_scatter_pool_slots,
                 kpool_assemble_softmax_rotate_write_cache,
                 scatter_kpool_tail_updates,
             )
@@ -403,15 +325,26 @@ class IndexerKPool(MultiPlatformOp):
             pool = get_token_to_kv_pool()
             if hasattr(pool, "invalidate_index_buffer_for_layer"):
                 pool.invalidate_index_buffer_for_layer(layer_id)
+            layer_owned = not (
+                hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id)
+            )
+            if not layer_owned:
+                return None
 
-            writes, tails = plan.writes, plan.tails
+            writes, tails, cp = plan.writes, plan.tails, plan.cp
             if writes.is_empty and tails.is_empty:
                 return None
 
             tail_k_buf, tail_score_buf = pool.get_compress_tail_buffers(layer_id)
+            layer_sharded = bool(getattr(pool, "layer_shard_enabled", False))
+            cache_cp = None if layer_sharded else cp
             if os.environ.get("SGLANG_DSA_KPOOL_DEBUG_BOUNDS") == "1":
                 if not writes.is_empty:
-                    active = torch.ones_like(writes.req, dtype=torch.bool)
+                    active = (
+                        cache_cp.local_write_mask
+                        if cache_cp is not None
+                        else torch.ones_like(writes.req, dtype=torch.bool)
+                    )
                     if bool(active.any().item()):
                         active_req = writes.req[active]
                         active_write_loc = writes.write_loc[active]
@@ -429,7 +362,7 @@ class IndexerKPool(MultiPlatformOp):
                         max_req = int(active_req.max().item())
                         min_loc = int(active_write_loc.min().item())
                         max_loc = int(active_write_loc.max().item())
-                        max_page = max_loc // int(pool.index_page_size)
+                        max_page = max_loc // int(pool.slots_per_page)
                         if (
                             min_chunk < 0
                             or max_chunk >= key.shape[0]
@@ -447,7 +380,9 @@ class IndexerKPool(MultiPlatformOp):
                                 f"{key.shape=}, {gate_score.shape=}, {tail_k_buf.shape=}, "
                                 f"{pool.get_index_k_with_scale_buffer(layer_id=layer_id).shape=}, "
                                 f"{min_chunk=}, {max_chunk=}, {min_req=}, {max_req=}, "
-                                f"{min_loc=}, {max_loc=}, {pool.index_page_size=}"
+                                f"{min_loc=}, {max_loc=}, {pool.slots_per_page=}, "
+                                f"cp_rank={cache_cp.rank if cache_cp is not None else None}, "
+                                f"cp_size={cache_cp.size if cache_cp is not None else None}"
                             )
                 if not tails.is_empty:
                     tail_chunk_max = tails.chunk_src.to(torch.long) + torch.clamp(
@@ -484,8 +419,20 @@ class IndexerKPool(MultiPlatformOp):
                     tail_logical_base=writes.tail_logical_base,
                     ape=self.index_kpool_compress_ape,
                     loc=writes.write_loc,
+                    write_mask=(
+                        cache_cp.local_write_mask if cache_cp is not None else None
+                    ),
                     round_scale=self.scale_fmt is not None,
                 )
+                if cache_cp is not None and write_cache:
+                    all_gather_and_scatter_pool_slots(
+                        buf=buf,
+                        local_locs=writes.write_loc,
+                        owner_rank=cache_cp.owner_rank,
+                        cp_size=cache_cp.size,
+                        cp_rank=cache_cp.rank,
+                        slots_per_page=pool.slots_per_page,
+                    )
 
             if not tails.is_empty:
                 scatter_kpool_tail_updates(
@@ -531,7 +478,7 @@ class IndexerKPool(MultiPlatformOp):
                 )
 
             pool_start_id = first_pos // kpool
-            page_size = attn_metadata.page_size
+            page_size = get_token_to_kv_pool().page_size
             use_returned_compressed = return_compressed and (
                 not write_cache or pool_start_id == 0
             )
@@ -608,16 +555,11 @@ class IndexerKPool(MultiPlatformOp):
         return_compressed: bool = False,
         write_cache: bool = True,
     ):
-        if gate_score is None:
-            gate_score = F.linear(x, self.index_kpool_compress_gate)
-
-        from sglang.srt.layers.cp.interleave_kpool import materialize_compression_inputs
-
-        key, gate_score, positions = materialize_compression_inputs(
-            key, gate_score, positions, forward_batch
-        )
         if key.shape[0] == 0:
             return None
+
+        if gate_score is None:
+            gate_score = F.linear(x, self.index_kpool_compress_gate)
 
         if forward_batch.forward_mode.is_decode_or_idle():
             self._compress_write_decode(
@@ -660,11 +602,8 @@ class IndexerKPool(MultiPlatformOp):
         enable_dual_stream: bool,
         forward_batch: ForwardBatch,
         precompute_compress_gate: bool = False,
-        precompute_head_gate: bool = False,
     ):
         gate_score = None
-        head_weights = None
-        apply_rope = not self.skip_rope and self.rope_head_dim > 0
         if enable_dual_stream:
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
@@ -682,10 +621,6 @@ class IndexerKPool(MultiPlatformOp):
                     [self.rope_head_dim, self.head_dim - self.rope_head_dim],
                     dim=-1,
                 )
-            if precompute_head_gate:
-                head_weights = self._project_and_scale_head_gates(x)
-            if not apply_rope:
-                query = rotate_activation(query)
             with torch.cuda.stream(self.alt_stream):
                 key, _ = self.wk(x)
                 key = self.k_norm(key)
@@ -713,16 +648,15 @@ class IndexerKPool(MultiPlatformOp):
                 key, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1
             )
 
-        if apply_rope:
+        if not self.skip_rope:
             q_rope, k_rope = self.rotary_emb(positions, q_rope, k_rope)
 
             query[..., : self.rope_head_dim] = q_rope
             key[..., : self.rope_head_dim] = k_rope
 
-        if apply_rope or not enable_dual_stream:
-            query = rotate_activation(query)
+        query = rotate_activation(query)
 
-        return query, key, gate_score, head_weights
+        return query, key, gate_score
 
     def _get_k_bf16(
         self,
@@ -771,7 +705,6 @@ class IndexerKPool(MultiPlatformOp):
         row_starts: Optional[torch.Tensor] = None,
         out_rows: Optional[int] = None,
         page_table_row_index: Optional[torch.Tensor] = None,
-        topk_v2_plan: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
             topk_from_pooled_history_logits,
@@ -792,7 +725,7 @@ class IndexerKPool(MultiPlatformOp):
         return topk_from_pooled_history_logits(
             logits=logits,
             group_lengths=pool_lens,
-            kpool=self.index_kpool,
+            pool_size=self.index_kpool,
             topk=self.index_topk,
             page_table=page_table,
             topk_offsets=topk_offsets,
@@ -800,7 +733,6 @@ class IndexerKPool(MultiPlatformOp):
             row_starts=row_starts,
             out_rows=out_rows,
             page_table_row_index=page_table_row_index,
-            topk_v2_plan=topk_v2_plan,
         )
 
     def _get_kpool_decode_metadata(
@@ -810,13 +742,7 @@ class IndexerKPool(MultiPlatformOp):
         seqlens_32: torch.Tensor,
         blocksize: int,
         build_schedule_metadata: bool = True,
-    ) -> Tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-    ]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
             build_pooled_page_table_64,
         )
@@ -826,14 +752,9 @@ class IndexerKPool(MultiPlatformOp):
         if plan is not None and plan.pool_seqlens_per_q is not None:
             pool_seqlens = plan.pool_seqlens_per_q[: seqlens_32.shape[0]]
             pool_context_lens = pool_seqlens.contiguous().view(-1, 1)
-            pool_block_tables = attn_metadata.pooled_real_page_table
-            if (
-                pool_block_tables is None
-                or attn_metadata.pooled_index_kpool != self.index_kpool
-            ):
-                pool_block_tables = build_pooled_page_table_64(
-                    block_tables, self.index_kpool
-                ).contiguous()
+            pool_block_tables = build_pooled_page_table_64(
+                block_tables, self.index_kpool
+            ).contiguous()
             pool_schedule_metadata = plan.pool_schedule_metadata
             if pool_schedule_metadata is None and build_schedule_metadata:
                 pool_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
@@ -844,13 +765,9 @@ class IndexerKPool(MultiPlatformOp):
                 pool_context_lens,
                 pool_block_tables,
                 pool_schedule_metadata,
-                _topk_v2_plan_for(
-                    owned_plan=plan.pool_topk_v2_plan, pool_lens=pool_seqlens
-                ),
             )
 
         pool_seqlens = attn_metadata.pooled_cache_seqlens_int32
-        topk_v2_plan = attn_metadata.pooled_topk_v2_plan
         pool_block_tables = attn_metadata.pooled_real_page_table
         pool_schedule_metadata = attn_metadata.pooled_paged_mqa_schedule_metadata
 
@@ -866,7 +783,6 @@ class IndexerKPool(MultiPlatformOp):
                 block_tables, self.index_kpool
             ).contiguous()
             pool_schedule_metadata = None
-            topk_v2_plan = None
         else:
             pool_seqlens = pool_seqlens[: seqlens_32.shape[0]]
             pool_block_tables = pool_block_tables[
@@ -885,7 +801,6 @@ class IndexerKPool(MultiPlatformOp):
             pool_context_lens,
             pool_block_tables,
             pool_schedule_metadata,
-            _topk_v2_plan_for(owned_plan=topk_v2_plan, pool_lens=pool_seqlens),
         )
 
     @staticmethod
@@ -894,7 +809,7 @@ class IndexerKPool(MultiPlatformOp):
         paged_page_table: Optional[torch.Tensor] = None,
         paged_page_table_row_index: Optional[torch.Tensor] = None,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
-        if not _should_fuse_kpool_topk(metadata):
+        if not envs.SGLANG_DSA_FUSE_TOPK.get():
             return None, None, None
 
         topk_method = metadata.topk_transform_method
@@ -913,66 +828,11 @@ class IndexerKPool(MultiPlatformOp):
         return None, None, None
 
     @staticmethod
-    def _fp8_mqa_logits(
-        q_fp8: torch.Tensor,
-        k_fp8: torch.Tensor,
-        k_scale: torch.Tensor,
-        weights: torch.Tensor,
-        starts: torch.Tensor,
-        ends: torch.Tensor,
-        *,
-        clean_logits: bool,
-    ) -> torch.Tensor:
-        """Ragged MQA logits: DeepGEMM on CUDA, AITER's Triton kernel on ROCm."""
-        if is_hip():
-            from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
-
-            # above 2 GiB of fp32 logits the kernel miscompiles and abort()s the
-            # process (ROCm/aiter#5114); rows are independent, so block the queries
-            num_q, num_k = q_fp8.shape[0], k_fp8.shape[0]
-            rows_per_call = mqa_logits_rows_per_chunk(
-                num_rows=num_q,
-                # aiter pads each output row to 256 columns
-                row_bytes=mqa_logits_row_bytes(num_k),
-                budget_bytes=MQA_LOGITS_MAX_BYTES_ROCM,
-            )
-            if rows_per_call is None:
-                return fp8_mqa_logits(
-                    q_fp8,
-                    k_fp8,
-                    k_scale,
-                    weights,
-                    starts,
-                    ends,
-                    clean_logits=clean_logits,
-                )
-            logits = torch.empty(
-                (num_q, num_k), dtype=torch.float32, device=q_fp8.device
-            )
-            for i in range(0, num_q, rows_per_call):
-                rows = slice(i, i + rows_per_call)
-                logits[rows] = fp8_mqa_logits(
-                    q_fp8[rows],
-                    k_fp8,
-                    k_scale,
-                    weights[rows],
-                    starts[rows],
-                    ends[rows],
-                    clean_logits=clean_logits,
-                )
-            return logits
-
-        return deep_gemm.fp8_mqa_logits(
-            q_fp8, (k_fp8, k_scale), weights, starts, ends, clean_logits=clean_logits
-        )
-
-    @staticmethod
     def _should_use_tilelang_paged_mqa_logits(q_fp8: torch.Tensor) -> bool:
-        # q_fp8 is [tokens, heads, dim], without the next_n dim
         if not is_cuda():
             return False
         arch_major, _ = torch.cuda.get_device_capability(q_fp8.device)
-        num_heads = q_fp8.shape[1]
+        num_heads = q_fp8.shape[2]
         return arch_major == 9 and num_heads not in (32, 64)
 
     def _get_topk_paged(
@@ -987,7 +847,7 @@ class IndexerKPool(MultiPlatformOp):
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
 
         pool = get_token_to_kv_pool()
-        page_size = pool.index_page_size
+        page_size = pool.page_size
         # DeepGEMM paged-MQA requires 64-token pages.
         assert page_size == 64, "only support page size 64"
 
@@ -1009,7 +869,7 @@ class IndexerKPool(MultiPlatformOp):
         if n_real < num_q_padded:
             q_fp8 = q_fp8[:n_real]
             weights = weights[:n_real]
-        # aiter_paged_mqa_logits adds the next_n dim itself; the other two want it already there
+        q_fp8 = q_fp8.unsqueeze(1)  # the next_n dim is 1 now
         assert len(kv_cache_fp8.shape) == 2
         block_kv = 64
         num_heads_kv = 1
@@ -1019,54 +879,25 @@ class IndexerKPool(MultiPlatformOp):
         )
         assert len(weights.shape) == 3
         weights = weights.squeeze(2)
-        use_aiter_paged_mqa = self.paged_mqa_logits_backend.is_aiter()
-        use_tilelang_paged_mqa = (
-            not use_aiter_paged_mqa
-            and self._should_use_tilelang_paged_mqa_logits(q_fp8)
-        )
+        use_tilelang_paged_mqa = self._should_use_tilelang_paged_mqa_logits(q_fp8)
 
-        (
-            pool_seqlens,
-            pool_context_lens,
-            pool_block_tables,
-            pool_schedule_metadata,
-            topk_v2_plan,
-        ) = self._get_kpool_decode_metadata(
-            metadata=metadata,
-            block_tables=block_tables,
-            seqlens_32=seqlens_32,
-            blocksize=blocksize,
-            build_schedule_metadata=not (use_aiter_paged_mqa or use_tilelang_paged_mqa),
+        pool_seqlens, pool_context_lens, pool_block_tables, pool_schedule_metadata = (
+            self._get_kpool_decode_metadata(
+                metadata,
+                block_tables,
+                seqlens_32,
+                blocksize,
+                build_schedule_metadata=not use_tilelang_paged_mqa,
+            )
         )
         pool_max_seq_len = pool_block_tables.shape[1] * blocksize
-        if use_aiter_paged_mqa:
-            # kpool_fp8_index writes in AITER's tile order, so a row-major reader would misread the cache
-            if not aiter_can_use_preshuffle_paged_mqa():
-                raise RuntimeError(
-                    "The ROCm k-pool indexer needs AITER's preshuffle paged-MQA "
-                    "kernel. It requires Triton >= 3.5.0, or "
-                    "AITER_ENABLE_AOT_GLUON_PA_MQA_LOGITS=1 with the AOT gluon "
-                    "artifacts present in the image."
-                )
-            from sglang.kernels.ops.attention.dsa import aiter_paged_mqa_logits
-
-            logits = aiter_paged_mqa_logits(
-                q_fp8,
-                kv_cache_fp8,
-                weights,
-                pool_seqlens,
-                pool_block_tables,
-                pool_max_seq_len,
-                preshuffle=True,
-                kv_block_size=block_kv,
-            )
-        elif use_tilelang_paged_mqa:
+        if use_tilelang_paged_mqa:
             from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
                 tilelang_fp8_paged_mqa_logits,
             )
 
             logits = tilelang_fp8_paged_mqa_logits(
-                q_fp8.unsqueeze(1),
+                q_fp8,
                 kv_cache_fp8,
                 weights,
                 pool_seqlens,
@@ -1077,7 +908,7 @@ class IndexerKPool(MultiPlatformOp):
             )
         else:
             logits = deep_gemm.fp8_paged_mqa_logits(
-                q_fp8.unsqueeze(1),
+                q_fp8,
                 kv_cache_fp8,
                 weights,
                 pool_context_lens,
@@ -1089,9 +920,8 @@ class IndexerKPool(MultiPlatformOp):
 
         page_table_1, topk_offsets, _ = self._kpool_fused_topk_mapping(metadata)
         topk_result = self._topk_from_kpool_logits(
-            logits=logits,
-            pool_lens=pool_seqlens,
-            topk_v2_plan=topk_v2_plan,
+            logits,
+            pool_seqlens,
             seq_lens=seqlens_32,
             page_table=page_table_1,
             topk_offsets=topk_offsets,
@@ -1099,81 +929,18 @@ class IndexerKPool(MultiPlatformOp):
         )
         return topk_result
 
-    def _kpool_topk_by_row_chunks(
-        self,
-        *,
-        q_fp8: torch.Tensor,
-        weights: torch.Tensor,
-        kv_fp8: Optional[Tuple[torch.Tensor, torch.Tensor]],
-        logits_starts: Optional[torch.Tensor],
-        logits_ends: torch.Tensor,
-        pool_lens: torch.Tensor,
-        seq_lens: Optional[torch.Tensor],
-        page_table: Optional[torch.Tensor],
-        page_table_row_index: Optional[torch.Tensor],
-        topk_offsets: Optional[torch.Tensor],
-        topk_row_starts: Optional[torch.Tensor],
-        row_chunks: Tuple[slice, ...],
-        out_rows: Optional[int],
-    ) -> torch.Tensor:
-        # Each row's top-k reads only its own logits row, pooled length and
-        # page-table row, so row chunks select the same pages as one pass.
-        single_chunk = len(row_chunks) == 1
-        topk_result = None
-        for rows in row_chunks:
-            if kv_fp8 is None:
-                # No pooled keys yet: every row scores an empty key set.
-                logits = torch.empty(
-                    (rows.stop - rows.start, 0),
-                    dtype=torch.float32,
-                    device=q_fp8.device,
-                )
-            else:
-                assert logits_starts is not None
-                k_fp8, k_scale = kv_fp8
-                logits = self._fp8_mqa_logits(
-                    q_fp8=q_fp8[rows].contiguous(),
-                    k_fp8=k_fp8,
-                    k_scale=k_scale,
-                    weights=weights[rows].contiguous(),
-                    starts=logits_starts[rows],
-                    ends=logits_ends[rows],
-                    clean_logits=True,
-                )
-            topk_chunk = self._topk_from_kpool_logits(
-                logits=logits,
-                pool_lens=pool_lens[rows],
-                seq_lens=_slice_rows(tensor=seq_lens, rows=rows),
-                # Addressed by request-pool ID through page_table_row_index,
-                # so never sliced; without a row index it is per-query.
-                page_table=(
-                    page_table
-                    if page_table_row_index is not None
-                    else _slice_rows(tensor=page_table, rows=rows)
-                ),
-                topk_offsets=_slice_rows(tensor=topk_offsets, rows=rows),
-                row_starts=_slice_rows(tensor=topk_row_starts, rows=rows),
-                out_rows=out_rows if single_chunk else None,
-                page_table_row_index=_slice_rows(
-                    tensor=page_table_row_index, rows=rows
-                ),
-            )
-            if single_chunk:
-                return topk_chunk
-            # Free this chunk's logits before the next one allocates.
-            del logits
-            if topk_result is None:
-                # Rows past the last chunk are padding, matching out_rows.
-                num_out_rows = row_chunks[-1].stop if out_rows is None else out_rows
-                topk_result = torch.full(
-                    (num_out_rows, topk_chunk.shape[1]),
-                    -1,
-                    dtype=topk_chunk.dtype,
-                    device=topk_chunk.device,
-                )
-            topk_result[rows] = topk_chunk
-        assert topk_result is not None
-        return topk_result
+    def _should_chunk_mqa_logits(
+        self, num_q: int, num_k: int, device: torch.device
+    ) -> Tuple[bool, int]:
+        if num_q * num_k < 8_000_000:
+            return False, 0
+
+        free_mem, total_mem = torch.cuda.mem_get_info(device)
+        bytes_per_elem = 4
+        logits_bytes = num_q * num_k * bytes_per_elem
+
+        need_chunk = (logits_bytes * 2 > free_mem) or (logits_bytes > total_mem * 0.3)
+        return need_chunk, free_mem
 
     def _get_topk_ragged_kpool_plan(
         self,
@@ -1201,11 +968,19 @@ class IndexerKPool(MultiPlatformOp):
         total_k_rows = plan.ragged_total_k_rows
 
         n_real = seq_lens_expanded.shape[0]
-        assert n_real <= total_q, (
-            f"plan has more real rows ({n_real}) than q_fp8 ({total_q})"
-        )
+        row_select = None
+        if n_real > total_q:
+            row_select = cp_zigzag_full_plan_rows(forward_batch, device)
+            if row_select is not None:
+                seq_lens_expanded = seq_lens_expanded.index_select(0, row_select)
+                pool_lens = pool_lens.index_select(0, row_select)
+                ks_per_q = ks_per_q.index_select(0, row_select)
+                ke_per_q = ke_per_q.index_select(0, row_select)
+                n_real = seq_lens_expanded.shape[0]
+        assert (
+            n_real <= total_q
+        ), f"plan has more real rows ({n_real}) than q_fp8 ({total_q})"
 
-        kv_fp8 = None
         if total_k_rows > 0:
             k_u8 = plan.ragged_k_u8
             k_scale = plan.ragged_k_scale
@@ -1220,38 +995,154 @@ class IndexerKPool(MultiPlatformOp):
                 scale_out=k_scale,
             )
             k_fp8 = k_u8.view(torch.float8_e4m3fn)
-            kv_fp8 = (k_fp8.contiguous(), k_scale.contiguous())
+            logits = deep_gemm.fp8_mqa_logits(
+                q_fp8[:n_real].contiguous(),
+                (k_fp8.contiguous(), k_scale.contiguous()),
+                weights[:n_real].contiguous(),
+                ks_per_q,
+                ke_per_q,
+                clean_logits=True,
+            )
+        else:
+            logits = torch.empty((n_real, 0), dtype=torch.float32, device=device)
 
         topk_method = metadata.topk_transform_method
         attn_metadata = metadata.attn_metadata
         page_table_all = None
         page_table_row_index_all = None
         topk_offsets_all = None
-        if _should_fuse_kpool_topk(metadata):
+        if envs.SGLANG_DSA_FUSE_TOPK.get():
             if topk_method == TopkTransformMethod.PAGED:
                 page_table_all = plan.ragged_paged_page_table
                 page_table_row_index_all = plan.ragged_paged_page_table_row_index
+                if page_table_row_index_all is not None and row_select is not None:
+                    page_table_row_index_all = page_table_row_index_all.index_select(
+                        0, row_select
+                    )
+                elif page_table_all is not None and row_select is not None:
+                    page_table_all = page_table_all.index_select(0, row_select)
             elif topk_method == TopkTransformMethod.RAGGED:
                 topk_offsets_all = attn_metadata.topk_indices_offset
-        # The plan's table is req_to_token, indexed by request-pool ID.
-        assert page_table_all is None or page_table_row_index_all is not None
+                if topk_offsets_all is not None and row_select is not None:
+                    topk_offsets_all = topk_offsets_all.index_select(0, row_select)
 
-        return self._kpool_topk_by_row_chunks(
-            q_fp8=q_fp8,
-            weights=weights,
-            kv_fp8=kv_fp8,
-            logits_starts=ks_per_q,
-            logits_ends=ke_per_q,
-            pool_lens=pool_lens,
+        return self._topk_from_kpool_logits(
+            logits,
+            pool_lens,
             seq_lens=seq_lens_expanded,
             page_table=page_table_all,
-            page_table_row_index=page_table_row_index_all,
             topk_offsets=topk_offsets_all,
-            topk_row_starts=ks_per_q,
-            row_chunks=_mqa_logits_row_chunks(
-                num_rows=n_real, num_cols=total_k_rows, device=device
-            ),
+            row_starts=ks_per_q,
             out_rows=total_q,
+            page_table_row_index=page_table_row_index_all,
+        )
+
+    def _get_topk_ragged_with_cp(
+        self,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        metadata: BaseIndexerMetadata,
+        kv_len: int,
+        actual_seq_q: int,
+        cp_index: Optional[List[Tuple[int, int, int]]] = None,
+    ) -> torch.Tensor:
+        from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+            build_pooled_page_table_64,
+            gather_index_k_scale_prefix_into,
+        )
+
+        assert cp_index is None, "DSA kpool CP topk currently supports batch size 1"
+        assert forward_batch.batch_size == 1
+        assert len(weights.shape) == 3
+        weights = weights.squeeze(-1)
+
+        pool = get_token_to_kv_pool()
+        pool_size = self.index_kpool
+        slots_per_page = pool.slots_per_page
+        device = q_fp8.device
+        out_rows = q_fp8.shape[0]
+        actual_seq_q = int(actual_seq_q)
+
+        assert forward_batch.seq_lens_cpu is not None
+        assert forward_batch.extend_seq_lens_cpu is not None
+        kv_len_token = int(
+            forward_batch.seq_lens_cpu[0].item()
+            - forward_batch.extend_seq_lens_cpu[0]
+            + kv_len
+        )
+        pool_kv_len = kv_len_token // pool_size
+
+        q_work = q_fp8[:actual_seq_q].contiguous()
+        weights_work = weights[:actual_seq_q].contiguous()
+        tail_tokens = torch.arange(
+            kv_len_token - actual_seq_q + 1,
+            kv_len_token + 1,
+            dtype=torch.int32,
+            device=device,
+        )
+
+        if pool_kv_len > 0 and actual_seq_q > 0:
+            block_tables = metadata.get_page_table_64()
+            bt_row = block_tables[0]
+            n_pages = (pool_kv_len + slots_per_page - 1) // slots_per_page
+            packed_page_indices = (
+                build_pooled_page_table_64(bt_row, pool_size)[:n_pages]
+                .to(torch.int32)
+                .contiguous()
+            )
+            k_u8 = torch.empty(
+                (pool_kv_len, self.head_dim), dtype=torch.uint8, device=device
+            )
+            k_scale = torch.empty((pool_kv_len,), dtype=torch.float32, device=device)
+            gather_index_k_scale_prefix_into(
+                pool=pool,
+                buf=self._get_index_k_read_buffer(pool, layer_id),
+                page_indices=packed_page_indices,
+                seq_len=pool_kv_len,
+                k_out=k_u8,
+                scale_out=k_scale,
+            )
+            k_fp8 = k_u8.view(torch.float8_e4m3fn)
+            ks = torch.zeros((actual_seq_q,), dtype=torch.int32, device=device)
+            ke = torch.div(tail_tokens, pool_size, rounding_mode="floor").to(
+                torch.int32
+            )
+            logits = deep_gemm.fp8_mqa_logits(
+                q_work,
+                (k_fp8.contiguous(), k_scale.contiguous()),
+                weights_work,
+                ks,
+                ke,
+                clean_logits=True,
+            )
+            pool_lens = ke
+        else:
+            logits = torch.empty((actual_seq_q, 0), dtype=torch.float32, device=device)
+            pool_lens = torch.zeros((actual_seq_q,), dtype=torch.int32, device=device)
+            ks = torch.zeros((actual_seq_q,), dtype=torch.int32, device=device)
+
+        page_table_local = None
+        topk_method = metadata.topk_transform_method
+        if envs.SGLANG_DSA_FUSE_TOPK.get() and topk_method == TopkTransformMethod.PAGED:
+            req_pool_idx = int(forward_batch.req_pool_indices[0].item())
+            page_table_local = (
+                get_req_to_token_pool()
+                .req_to_token[req_pool_idx, :kv_len_token]
+                .to(torch.int32)
+                .unsqueeze(0)
+                .expand(actual_seq_q, -1)
+            )
+
+        return self._topk_from_kpool_logits(
+            logits,
+            pool_lens,
+            seq_lens=tail_tokens,
+            page_table=page_table_local,
+            topk_offsets=None,
+            row_starts=ks,
+            out_rows=out_rows,
         )
 
     def _get_topk_ragged_kpool(
@@ -1275,11 +1166,10 @@ class IndexerKPool(MultiPlatformOp):
             and forward_batch.extend_seq_lens_cpu is not None
         )
 
-        kpool = self.index_kpool
-        page_size = metadata.attn_metadata.page_size
-        index_page_size = get_token_to_kv_pool().index_page_size
+        pool_size = self.index_kpool
+        page_size = get_token_to_kv_pool().page_size
         token_nums = q_fp8.shape[0]
-        tail_pool = kpool - 1
+        tail_pool = pool_size - 1
         topk_result = torch.empty(
             (token_nums, self.index_topk + tail_pool),
             device=q_fp8.device,
@@ -1308,7 +1198,7 @@ class IndexerKPool(MultiPlatformOp):
                 continue
 
             seq_len = int(forward_batch.seq_lens_cpu[i].item())
-            pool_seq_len = seq_len // kpool
+            pool_seq_len = seq_len // pool_size
             req_pool_idx = int(forward_batch.req_pool_indices[i].item())
             if (
                 cache_write_stream is not None
@@ -1323,7 +1213,7 @@ class IndexerKPool(MultiPlatformOp):
             local_seqlens = seq_lens_expanded[q_slice]
             if pooled_seq_lens_expanded is None:
                 local_pool_lens = torch.div(
-                    local_seqlens, kpool, rounding_mode="floor"
+                    local_seqlens, pool_size, rounding_mode="floor"
                 ).to(torch.int32)
             else:
                 local_pool_lens = pooled_seq_lens_expanded[q_slice]
@@ -1391,11 +1281,9 @@ class IndexerKPool(MultiPlatformOp):
                             token_page_table = block_tables[
                                 i, :num_token_pages
                             ].contiguous()
-                            pool_pages = (
-                                curr_pool_start + index_page_size - 1
-                            ) // index_page_size
+                            pool_pages = (curr_pool_start + page_size - 1) // page_size
                             pooled_page_table = build_pooled_page_table_64(
-                                token_page_table, kpool
+                                token_page_table, pool_size
                             )[:pool_pages].contiguous()
                         k_u8 = torch.empty(
                             (pool_seq_len, self.head_dim),
@@ -1433,11 +1321,9 @@ class IndexerKPool(MultiPlatformOp):
                         token_page_table = block_tables[
                             i, :num_token_pages
                         ].contiguous()
-                        pool_pages = (
-                            pool_seq_len + index_page_size - 1
-                        ) // index_page_size
+                        pool_pages = (pool_seq_len + page_size - 1) // page_size
                         pooled_page_table = build_pooled_page_table_64(
-                            token_page_table, kpool
+                            token_page_table, pool_size
                         )[:pool_pages].contiguous()
                     seq_len_t = torch.tensor(
                         [pool_seq_len], dtype=torch.int32, device=q_fp8.device
@@ -1457,15 +1343,23 @@ class IndexerKPool(MultiPlatformOp):
                     and zero_starts_by_batch[i] is not None
                     else torch.zeros((q_len,), dtype=torch.int32, device=q_fp8.device)
                 )
-                local_kv_fp8 = (k_fp8.contiguous(), k_scale.contiguous())
+                local_logits = deep_gemm.fp8_mqa_logits(
+                    q_fp8[q_slice].contiguous(),
+                    (k_fp8.contiguous(), k_scale.contiguous()),
+                    weights[q_slice].contiguous(),
+                    row_starts,
+                    local_pool_lens,
+                    clean_logits=True,
+                )
             else:
-                row_starts = None
-                local_kv_fp8 = None
+                local_logits = torch.empty(
+                    (q_len, 0), dtype=torch.float32, device=q_fp8.device
+                )
 
             page_table_local = None
             topk_offsets_local = None
             if (
-                _should_fuse_kpool_topk(metadata)
+                envs.SGLANG_DSA_FUSE_TOPK.get()
                 and topk_method == TopkTransformMethod.PAGED
             ):
                 page_table_local = (
@@ -1475,29 +1369,18 @@ class IndexerKPool(MultiPlatformOp):
                 )
                 page_table_local = page_table_local.unsqueeze(0).expand(q_len, -1)
             elif (
-                _should_fuse_kpool_topk(metadata)
+                envs.SGLANG_DSA_FUSE_TOPK.get()
                 and topk_method == TopkTransformMethod.RAGGED
                 and topk_offsets is not None
             ):
                 topk_offsets_local = topk_offsets[q_slice]
 
-            # One request's logits still scale with its own context.
-            local_topk = self._kpool_topk_by_row_chunks(
-                q_fp8=q_fp8[q_slice],
-                weights=weights[q_slice],
-                kv_fp8=local_kv_fp8,
-                logits_starts=row_starts,
-                logits_ends=local_pool_lens,
-                pool_lens=local_pool_lens,
+            local_topk = self._topk_from_kpool_logits(
+                local_logits,
+                local_pool_lens,
                 seq_lens=local_seqlens,
                 page_table=page_table_local,
-                page_table_row_index=None,
                 topk_offsets=topk_offsets_local,
-                topk_row_starts=None,
-                row_chunks=_mqa_logits_row_chunks(
-                    num_rows=q_len, num_cols=pool_seq_len, device=q_fp8.device
-                ),
-                out_rows=None,
             )
 
             topk_result[q_slice] = local_topk
@@ -1534,7 +1417,7 @@ class IndexerKPool(MultiPlatformOp):
 
         assert forward_batch.forward_mode.is_extend_without_speculative()
 
-        page_size = get_token_to_kv_pool().index_page_size
+        page_size = get_token_to_kv_pool().page_size
         assert page_size == 64, "only support page size 64"
         assert len(weights.shape) == 3
         weights = weights.squeeze(-1)
@@ -1594,12 +1477,12 @@ class IndexerKPool(MultiPlatformOp):
         enable_dual_stream: bool,
         return_indices: bool = True,
     ) -> Optional[torch.Tensor]:
-        assert is_cuda() or is_hip(), "DSA kpool target_verify needs CUDA or ROCm"
+        assert is_cuda(), "DSA kpool target_verify is CUDA-only"
         plan = metadata.attn_metadata.kpool_write_plan
         assert plan is not None, "DSA kpool target_verify requires kpool_write_plan"
         num_draft_tokens = plan.num_draft_tokens
 
-        query, key, gate_score_maybe, head_weights = self._get_q_k_bf16(
+        query, key, gate_score_maybe = self._get_q_k_bf16(
             q_lora,
             x,
             positions,
@@ -1608,7 +1491,6 @@ class IndexerKPool(MultiPlatformOp):
             precompute_compress_gate=(
                 enable_dual_stream and self.compress_gate_stream is not None
             ),
-            precompute_head_gate=enable_dual_stream and return_indices,
         )
 
         pool = get_token_to_kv_pool()
@@ -1647,7 +1529,7 @@ class IndexerKPool(MultiPlatformOp):
                 self.alt_stream.wait_stream(self.compress_gate_stream)
             if return_indices:
                 q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                weights = self._get_logits_head_gate(x, q_scale)
             with torch.cuda.stream(self.alt_stream):
                 _compress_write()
             current_stream.wait_stream(self.alt_stream)
@@ -1655,7 +1537,7 @@ class IndexerKPool(MultiPlatformOp):
             _compress_write()
             if return_indices:
                 q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                weights = self._get_logits_head_gate(x, q_scale)
 
         if not return_indices:
             return None
@@ -1669,58 +1551,11 @@ class IndexerKPool(MultiPlatformOp):
         forward_batch: ForwardBatch,
         layer_id: int,
         return_indices: bool = True,
-        use_cuda_graph: bool = True,
-    ) -> Optional[torch.Tensor]:
-        if (
-            use_cuda_graph
-            and is_in_breakable_cuda_graph()
-            and forward_batch.forward_mode.is_extend_without_speculative()
-        ):
-            from sglang.srt.layers.attention.dsa.kpool_prefill_cuda_graph import (
-                bcg_kpool_indexer_prefill_with_output,
-            )
-
-            # K-pool prefill plans contain request-specific tensors and launch
-            # counts. Like the ordinary DSA indexer, execute them eagerly and
-            # bridge the result into a stable buffer for captured attention.
-            output = torch.empty(
-                (
-                    x.shape[0] if return_indices else 0,
-                    self.index_topk + self.index_kpool - 1,
-                ),
-                dtype=torch.int32,
-                device=x.device,
-            )
-            bcg_kpool_indexer_prefill_with_output(
-                self, x, q_lora, positions, output, layer_id
-            )
-            return output if return_indices else None
-        return self._forward_cuda_impl(
-            x,
-            q_lora,
-            positions,
-            forward_batch,
-            layer_id,
-            return_indices,
-        )
-
-    @property
-    def topk_output_width(self):
-        return self.index_topk + self.index_kpool - 1
-
-    def _forward_cuda_impl(
-        self,
-        x: torch.Tensor,
-        q_lora: torch.Tensor,
-        positions: torch.Tensor,
-        forward_batch: ForwardBatch,
-        layer_id: int,
-        return_indices: bool = True,
     ) -> Optional[torch.Tensor]:
         if is_hip():
-            from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
+            from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant
         elif not is_npu():
-            from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+            from sglang.kernels.ops.attention.dsa.triton_kernel import act_quant
 
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
@@ -1732,22 +1567,15 @@ class IndexerKPool(MultiPlatformOp):
             and get_is_capture_mode()
             and q_lora.shape[0] > 0
             and q_lora.shape[0] <= DUAL_STREAM_TOKEN_THRESHOLD
-            # The BCG eager break must finish its indexer work before starting
-            # the next capture segment; keep its projections on one stream.
-            and not (
-                is_in_breakable_cuda_graph()
-                and forward_batch.forward_mode.is_extend_without_speculative()
-            )
         )
 
         # Skip DSA if the attention backend chooses to skip this batch.
         if metadata is None:
             return None
 
-        # Spec-v2 decode/verify batches may carry no CPU seq_lens mirror (the
-        # backend opts out of the D2H); test emptiness on the device shape.
+        assert forward_batch.seq_lens_cpu is not None
         mode = forward_batch.forward_mode
-        if mode.is_idle() or forward_batch.seq_lens.shape[0] == 0:
+        if mode.is_idle() or len(forward_batch.seq_lens_cpu) == 0:
             return torch.full(
                 (x.shape[0], self.index_topk + self.index_kpool - 1),
                 -1,
@@ -1777,7 +1605,7 @@ class IndexerKPool(MultiPlatformOp):
                 max_kv_len = forward_batch.seq_lens_cpu.max().item()
                 skip_logits_computation = max_kv_len <= self.index_topk
 
-        if skip_logits_computation:
+        if skip_logits_computation and (not self.dsa_enable_prefill_cp):
             return self._forward_cuda_skip_logits(
                 x,
                 positions,
@@ -1795,24 +1623,51 @@ class IndexerKPool(MultiPlatformOp):
             and forward_batch.forward_mode.is_decode_or_idle()
             and self.compress_gate_stream is not None
         )
-        query, key, gate_score, head_weights = self._get_q_k_bf16(
+        query, key, gate_score = self._get_q_k_bf16(
             q_lora,
             x,
             positions,
             enable_dual_stream,
             forward_batch=forward_batch,
             precompute_compress_gate=precompute_compress_gate,
-            precompute_head_gate=enable_dual_stream and return_indices,
         )
+        use_cp = dsa_use_prefill_cp(forward_batch, self.dsa_enable_prefill_cp)
+        if use_cp:
+            if gate_score is None:
+                gate_score = self._compute_gate_score_if_missing(x, gate_score)
+            key, gate_score = self._cp_gather_concat(
+                [key, gate_score], self.cp_size, forward_batch
+            )
 
-        has_kpool_extend_plan = metadata.attn_metadata.kpool_extend_plan is not None
-        is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
-        defer_kpool_cache_write = (
-            is_prefill and return_indices and not has_kpool_extend_plan
-        )
-
-        def compress_write():
-            return self._compress_write(
+        weights = None
+        kpool_extend_cache = None
+        if enable_dual_stream and forward_batch.forward_mode.is_decode_or_idle():
+            current_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(current_stream)
+            if gate_score is not None:
+                self.alt_stream.wait_stream(self.compress_gate_stream)
+            with torch.cuda.stream(self.alt_stream):
+                self._compress_write(
+                    x=x,
+                    key=key,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    metadata=metadata,
+                    gate_score=gate_score,
+                )
+            q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+            weights = self._get_logits_head_gate(x, q_scale)
+            current_stream.wait_stream(self.alt_stream)
+        else:
+            q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+            has_kpool_extend_plan = metadata.attn_metadata.kpool_extend_plan is not None
+            defer_kpool_cache_write = (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and return_indices
+                and not has_kpool_extend_plan
+            )
+            kpool_extend_cache = self._compress_write(
                 x=x,
                 key=key,
                 positions=positions,
@@ -1820,35 +1675,22 @@ class IndexerKPool(MultiPlatformOp):
                 layer_id=layer_id,
                 metadata=metadata,
                 gate_score=gate_score,
-                return_compressed=is_prefill and return_indices,
+                return_compressed=(
+                    forward_batch.forward_mode.is_extend_without_speculative()
+                    and return_indices
+                ),
                 write_cache=not defer_kpool_cache_write,
             )
+            if (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and not return_indices
+            ):
+                return None
 
-        overlap_decode = (
-            enable_dual_stream and forward_batch.forward_mode.is_decode_or_idle()
-        )
-        if overlap_decode or self._can_overlap_prefill(forward_batch, return_indices):
-            current_stream = torch.cuda.current_stream()
-            self.alt_stream.wait_stream(current_stream)
-            if gate_score is not None:
-                self.alt_stream.wait_stream(self.compress_gate_stream)
-            with torch.cuda.stream(self.alt_stream):
-                kpool_extend_cache = compress_write()
-            if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
-            current_stream.wait_stream(self.alt_stream)
-        else:
-            if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-            kpool_extend_cache = compress_write()
-            if return_indices:
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+        if weights is None:
+            weights = self._get_logits_head_gate(x, q_scale)
 
-        if not return_indices:
-            return None
-
-        if is_cuda() or is_hip():
+        if is_cuda():
             if (
                 forward_batch.forward_mode.is_decode_or_idle()
                 or forward_batch.forward_mode.is_target_verify()
@@ -1858,7 +1700,45 @@ class IndexerKPool(MultiPlatformOp):
                     forward_batch, layer_id, q_fp8, weights, metadata
                 )
             else:
-                if has_kpool_extend_plan:
+                if (
+                    forward_batch.attn_cp_metadata is not None
+                    and self.dsa_enable_prefill_cp
+                    and is_dsa_prefill_cp_in_seq_split()
+                ):
+                    kv_len_prev = forward_batch.attn_cp_metadata.kv_len_prev_list[0]
+                    kv_len_next = forward_batch.attn_cp_metadata.kv_len_next_list[0]
+                    actual_seq_q_prev = (
+                        forward_batch.attn_cp_metadata.actual_seq_q_prev_list[0]
+                    )
+                    actual_seq_q_next = (
+                        forward_batch.attn_cp_metadata.actual_seq_q_next_list[0]
+                    )
+                    q_fp8_prev, q_fp8_next = torch.split(
+                        q_fp8, (q_fp8.shape[0] + 1) // 2, dim=0
+                    )
+                    weights_prev, weights_next = torch.split(
+                        weights, (weights.shape[0] + 1) // 2, dim=0
+                    )
+                    topk_result_prev = self._get_topk_ragged_with_cp(
+                        forward_batch,
+                        layer_id,
+                        q_fp8_prev,
+                        weights_prev,
+                        metadata,
+                        kv_len_prev,
+                        actual_seq_q_prev,
+                    )
+                    topk_result_next = self._get_topk_ragged_with_cp(
+                        forward_batch,
+                        layer_id,
+                        q_fp8_next,
+                        weights_next,
+                        metadata,
+                        kv_len_next,
+                        actual_seq_q_next,
+                    )
+                    topk_result = torch.cat([topk_result_prev, topk_result_next], dim=0)
+                elif has_kpool_extend_plan:
                     topk_result = self._get_topk_ragged_kpool_plan(
                         forward_batch,
                         layer_id,
@@ -1876,7 +1756,5 @@ class IndexerKPool(MultiPlatformOp):
                         kpool_extend_cache=kpool_extend_cache,
                     )
         else:
-            raise NotImplementedError(
-                "kpool indexer is only supported on CUDA and ROCm"
-            )
+            raise NotImplementedError("kpool indexer is only supported on CUDA")
         return topk_result

@@ -23,21 +23,22 @@ crate-type = ["cdylib"]
 [dependencies]
 async-stream = { workspace = true }
 pyo3 = { workspace = true }
-sglang-api-types = { path = "../sglang-api-types" }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
-tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
-prost-types = { workspace = true }
+prost = "0.13"
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+tonic = { version = "0.12", features = ["gzip", "transport"] }
 
-[dev-dependencies]
-# `ProstCodec` for the hand-rolled unary call in the metadata-service test.
-tonic-prost = { workspace = true }
+[build-dependencies]
+tonic-build = "0.12"
+# Fallback protoc for machines without a system install (see build.rs); keeps
+# `cargo clippy/check/build` and lint CI working without apt/brew protobuf.
+protoc-bin-vendored = "3"
 
 [features]
 default = ["pyo3/extension-module"]

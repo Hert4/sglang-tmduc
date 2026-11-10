@@ -39,16 +39,13 @@ class ExpertLocationDispatchInfo:
     rank_invariant: bool = False
 
     @classmethod
-    def init_new(cls, layer_id: int, *, is_draft: bool = False):
-        if is_draft:
-            return None
+    def init_new(cls, layer_id: int):
         ep_dispatch_algorithm = get_exec().moe.ep_dispatch_algorithm
+        expert_location_metadata = get_global_expert_location_metadata()
+        assert expert_location_metadata is not None
+
         if ep_dispatch_algorithm is None:
             return None
-        expert_location_metadata = get_global_expert_location_metadata()
-        assert expert_location_metadata is not None, (
-            "Expert dispatch requires placement metadata"
-        )
 
         return cls(
             ep_dispatch_algorithm=ep_dispatch_algorithm,
@@ -168,7 +165,7 @@ def _topk_ids_logical_to_physical_probability(
     """
     if not topk_ids.is_cuda:
         raise RuntimeError(
-            f"LP dispatch requires CUDA tensors; got topk_ids on {topk_ids.device}."
+            "LP dispatch requires CUDA tensors; got topk_ids on " f"{topk_ids.device}."
         )
     from sglang.kernels.ops.lplb import cuda_solver
 

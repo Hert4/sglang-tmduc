@@ -21,6 +21,7 @@ TEST_MODEL_MATRIX = {
 
 
 class TestAscendDeepSeekMTP(CustomTestCase):
+
     @classmethod
     def setUpClass(cls):
         cls.models = TEST_MODEL_MATRIX.keys()
@@ -38,8 +39,9 @@ class TestAscendDeepSeekMTP(CustomTestCase):
             32768,
             "--tp-size",
             16,
-            "--attn-dp-size",
+            "--dp-size",
             2,
+            "--enable-dp-attention",
             "--speculative-algorithm",
             "NEXTN",
             "--speculative-num-steps",
@@ -74,7 +76,7 @@ class TestAscendDeepSeekMTP(CustomTestCase):
                         num_questions=1319,
                         max_new_tokens=512,
                         parallel=128,
-                        host=self.url.hostname,
+                        host=f"http://{self.url.hostname}",
                         port=int(self.url.port),
                     )
 

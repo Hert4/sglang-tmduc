@@ -8,7 +8,6 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
@@ -90,7 +89,6 @@ from .speculative_cuda_graph_runner import (
 from .speculative_draft_runner import (
     EagleDraftRunnerSettings,
     _configure_runner_for_eagle_draft,
-    _DummyTpGroup,
     _reset_cuda_graph_test_buffers,
     _seeded_rng,
     _single_rank_graph_capture,
@@ -390,9 +388,12 @@ def run_mla_draft_extend_v2_cuda_graph_case(
 
 
 def _assert_draft_extend_v2_outputs_close(actual, expected, settings) -> None:
-    # DRAFT_EXTEND_V2 graph runner anchors selected-row next_token_logits and
-    # hidden_states. Selected-row topk_p / topk_index remain worker-owned and
-    # are computed after replay, so compare only what the graph anchors.
+    # DRAFT_EXTEND_V2 graph runner only anchors the full-row
+    # `next_token_logits` / `hidden_states`; the selected-row `topk_p` /
+    # `topk_index` are owned by EAGLEWorkerV2 and computed *after* replay (see
+    # `eagle_worker_v2._draft_extend_for_decode`). The graph computes no topk
+    # and `EAGLEDraftExtendCudaGraphRunner.replay` returns no topk fields, so
+    # the runner-mode reference must only compare what the graph anchors.
     torch.testing.assert_close(
         actual.next_token_logits,
         expected.next_token_logits,
@@ -533,7 +534,7 @@ def _capture_eagle_draft_extend_graph_runner(
             "sglang.srt.model_executor.runner.decode_cuda_graph_runner.get_available_gpu_memory",
             lambda *args, **kwargs: 0.0,
         ),
-        get_parallel().override(attn_cp_size=1, tp_rank=0, tp_group=_DummyTpGroup()),
+        get_parallel().override(attn_cp_size=1, tp_rank=0),
     ):
         _reset_cuda_graph_test_buffers()
         return EAGLEDraftExtendCudaGraphRunner(
@@ -569,9 +570,8 @@ def _run_eagle_draft_extend_eager(
     model_runner = (
         worker.model_runner if hasattr(worker, "model_runner") else worker.draft_runner
     )
-    with (
-        torch.no_grad(),
-        forward_context(ForwardContext(attn_backend=worker.draft_extend_attn_backend)),
+    with torch.no_grad(), forward_context(
+        ForwardContext(attn_backend=worker.draft_extend_attn_backend)
     ):
         worker.draft_extend_attn_backend.init_forward_metadata(batch)
         ret = model_runner.model.forward(
@@ -580,21 +580,6 @@ def _run_eagle_draft_extend_eager(
             batch,
         )
     return ret
-
-
-def _draft_extend_select_index(
-    batch: ForwardBatch, settings: EagleDraftRunnerSettings
-) -> torch.Tensor:
-    return (
-        torch.arange(
-            batch.batch_size,
-            dtype=torch.int64,
-            device=batch.input_ids.device,
-        )
-        * settings.speculative_num_draft_tokens
-        + batch.spec_info.num_accept_tokens
-        - 1
-    )
 
 
 def run_eagle_draft_extend_cuda_graph_runner_case(
@@ -628,11 +613,6 @@ def run_eagle_draft_extend_cuda_graph_runner_case(
             settings,
         )
         expected = _run_eagle_draft_extend_eager(eager_worker, eager_batch, settings)
-        select_index = _draft_extend_select_index(eager_batch, settings)
-        expected = LogitsProcessorOutput(
-            next_token_logits=expected.next_token_logits[select_index],
-            hidden_states=expected.hidden_states[select_index],
-        )
 
         graph_fixture, graph_worker, graph_backend = _build_eagle_draft_extend_fixture(
             testcase,
@@ -656,7 +636,7 @@ def run_eagle_draft_extend_cuda_graph_runner_case(
         adapter.prepare_replay_state(graph_fixture, case, draft_inputs, settings)
 
         testcase.assertTrue(graph_runner.can_run_graph(graph_batch))
-        actual = graph_runner.execute(graph_batch, select_index)
+        actual = graph_runner.execute(graph_batch)
         adapter.assert_outputs_close(actual, expected, settings)
     finally:
         _reset_cuda_graph_test_buffers()
@@ -673,7 +653,6 @@ class _EagleDraftExtendForward(nn.Module):
         device: str,
     ):
         super().__init__()
-        self.shared_experts_config = SharedExpertsConfig()
         self.module = module
         self.token_embed = nn.Embedding(
             vocab_size, hidden_size, dtype=dtype, device=device
@@ -684,8 +663,6 @@ class _EagleDraftExtendForward(nn.Module):
 
     def _select_logits_positions(self, forward_batch: ForwardBatch) -> torch.Tensor:
         if forward_batch.forward_mode.is_draft_extend_v2():
-            if forward_batch.spec_info.select_index is not None:
-                return forward_batch.spec_info.select_index
             return torch.arange(
                 forward_batch.input_ids.shape[0],
                 dtype=torch.int64,
@@ -712,12 +689,11 @@ class _EagleDraftExtendForward(nn.Module):
 
         hidden_states = hidden_states + self.token_embed(input_ids)
         hidden_states = self.module(hidden_states, forward_batch)
-        select_index = self._select_logits_positions(forward_batch)
-        hidden_states = hidden_states[select_index]
         logits = self.lm_head(hidden_states).float()
+        select_index = self._select_logits_positions(forward_batch)
         return LogitsProcessorOutput(
-            next_token_logits=logits,
-            hidden_states=hidden_states,
+            next_token_logits=logits[select_index],
+            hidden_states=hidden_states[select_index],
         )
 
 

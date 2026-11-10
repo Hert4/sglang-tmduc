@@ -87,8 +87,6 @@ class OpenAIServingDecisions(OpenAIServingBase):
         self.prompt_text_is_lossy = getattr(chat_serving, "_prompt_text_round_trip_is_lossy", False)
         # port 17/08: base chua co checkpoint quyet dinh (pplx-decider, model_config) -> luon None
         self.decision_config = getattr(self.tokenizer_manager.model_config, "decision_config", None)
-        self.joint_head_config = self.tokenizer_manager.model_config.joint_head_config
-        self.pointer_head = self.tokenizer_manager.model_config.pointer_head
         tokenizer = self.tokenizer_manager.tokenizer
         # Other tokenizers skip the shortcut in _encode_labels and check the full prompt.
         self.added_tokens = (

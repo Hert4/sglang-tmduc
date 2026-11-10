@@ -5,13 +5,12 @@ test_basic_sanity.py / test_basic_sanity_eagle3.py with the DFLASH path active
 import unittest
 
 from sglang.srt.utils import kill_process_tree
-from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.basic_api_contract_kit import BasicAPIContractMixin
 from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
 from sglang.test.kits.basic_scheduler_stress_kit import BasicSchedulerStressMixin
-from sglang.test.kits.eval_accuracy_kit import MMLUSanityMixin
+from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
 from sglang.test.kits.fwd_occupancy_kit import FwdOccupancyMixin
-from sglang.test.kits.spec_server_kits import SpecSamplingMaskKit
 from sglang.test.test_utils import (
     DEFAULT_DRAFT_MODEL_DFLASH,
     DEFAULT_TARGET_MODEL_DFLASH,
@@ -21,9 +20,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=91, stage="base-a", runner_config="1-gpu-small")
-# backend-specific: SAIL DFLASH verification kernels, decode graphs, and sampling masks.
-register_ppu_ci(est_time=450, suite="stage-a-test-1-gpu-ppu")
+register_cuda_ci(est_time=200, stage="base-a", runner_config="1-gpu-small")
 
 
 class TestBasicSanityDFlash(
@@ -31,8 +28,7 @@ class TestBasicSanityDFlash(
     BasicDecodeCorrectnessMixin,
     BasicSchedulerStressMixin,
     FwdOccupancyMixin,
-    MMLUSanityMixin,
-    SpecSamplingMaskKit,
+    GSM8KMixin,
     CustomTestCase,
 ):
     served_model_name = DEFAULT_TARGET_MODEL_DFLASH
@@ -43,7 +39,9 @@ class TestBasicSanityDFlash(
     fwd_occupancy_acc_length_threshold: float = 2.0
 
     model = DEFAULT_TARGET_MODEL_DFLASH
-    mmlu_accept_length_thres = 2.8
+    gsm8k_num_questions = 1400
+    gsm8k_accuracy_thres = 0.74
+    gsm8k_accept_length_thres = 2.8
 
     attention_backend = "triton"
     draft_attention_backend = "triton"
@@ -65,12 +63,12 @@ class TestBasicSanityDFlash(
                 "DFLASH",
                 "--speculative-draft-model-path",
                 DEFAULT_DRAFT_MODEL_DFLASH,
-                "--cuda-graph-max-bs-decode",
+                "--cuda-graph-max-bs",
                 "4",
                 "--mem-fraction-static",
                 "0.7",
                 "--enable-metrics",
-                "--cuda-graph-backend-prefill=disabled",
+                "--disable-piecewise-cuda-graph",
             ],
             env={"SGLANG_ENABLE_METRICS_DEVICE_TIMER": "1"},
         )

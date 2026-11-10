@@ -9,15 +9,14 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(
-    est_time=2800,
-    suite="nightly-acc-2-npu-a3",
+    est_time=3600,
+    suite="",
     nightly=True,
+    disabled="accuracy testcase",
 )
 
 QWEN3_6_35B_A3B_64K_PREFIX_ENVS = {
-    "PYTORCH_NPU_ALLOC_CONF": (
-        "expandable_segments:True,pin_memory_expandable_segments:True"
-    ),
+    "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "STREAMS_PER_DEVICE": "32",
     "DEEPEP_HCCL_BUFFSIZE": "300",
     "HCCL_SOCKET_IFNAME": "lo",
@@ -45,7 +44,7 @@ QWEN3_6_35B_A3B_64K_PREFIX_OTHER_ARGS = [
     "--max-prefill-tokens",
     65536,
     "--trust-remote-code",
-    "--mamba-radix-cache-strategy",
+    "--mamba-scheduler-strategy",
     "extra_buffer",
     "--max-running-requests",
     40,
@@ -53,7 +52,7 @@ QWEN3_6_35B_A3B_64K_PREFIX_OTHER_ARGS = [
     200,
     "--mem-fraction-static",
     0.9,
-    "--cuda-graph-bs-decode",
+    "--cuda-graph-bs",
     2,
     8,
     16,
@@ -89,14 +88,13 @@ class TestNPUQwen3_6_35BA3B_1P_AIME2026(TestNpuAccuracyTestCaseBase):
     model = QWEN3_6_35B_A3B_MODEL_PATH
     other_args = QWEN3_6_35B_A3B_64K_PREFIX_OTHER_ARGS
     envs = QWEN3_6_35B_A3B_64K_PREFIX_ENVS
-    max_retries = 2
     accuracy = 0.927
     datasets = ["aime26"]
     few_shot_num = 0
     eval_batch_size = 64
     generation_config = {
         "max_tokens": 65536,
-        "temperature": 0,
+        "temperature": 0.2,
         "repetition_penalty": 1.08,
     }
 

@@ -17,7 +17,6 @@ from dateutil.tz import UTC
 
 import sglang
 import sglang.multimodal_gen.envs as envs
-from sglang.multimodal_gen.runtime.observability.metrics import get_metrics
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     CYAN,
@@ -51,20 +50,16 @@ class MemorySnapshot:
         }
 
 
-@dataclasses.dataclass(eq=False)
+@dataclasses.dataclass
 class RequestMetrics:
     """Performance metrics for a single request, including timings and memory snapshots."""
 
     def __init__(self, request_id: str):
         self.request_id = request_id
         self.stages: Dict[str, float] = {}
-        self.denoising_stages: set[str] = set()
         self.steps: list[float] = []
         self.total_duration_ms: float = 0.0
         self.suppress_stage_breakdown: bool = False
-        # Set on the first request after a failed request-based warmup: its
-        # timing includes first-use cost the warmup was meant to absorb.
-        self.warmup_failed: bool = False
         # memory tracking: {checkpoint_name: MemorySnapshot}
         self.memory_snapshots: Dict[str, MemorySnapshot] = {}
 
@@ -94,10 +89,8 @@ class RequestMetrics:
         return {
             "request_id": self.request_id,
             "stages": self.stages,
-            "denoising_stages": sorted(self.denoising_stages),
             "steps": self.steps,
             "total_duration_ms": self.total_duration_ms,
-            "warmup_failed": self.warmup_failed,
             "memory_snapshots": {
                 name: snapshot.to_dict()
                 for name, snapshot in self.memory_snapshots.items()
@@ -126,9 +119,7 @@ def get_git_commit_hash() -> str:
         if not commit_hash:
             commit_hash = (
                 subprocess.check_output(
-                    ["git", "rev-parse", "HEAD"],
-                    stderr=subprocess.DEVNULL,
-                    cwd=os.path.dirname(os.path.abspath(sglang.__file__)),
+                    ["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL
                 )
                 .strip()
                 .decode("utf-8")
@@ -281,7 +272,6 @@ class StageProfiler:
         record_as_step: bool = False,
     ):
         self.stage_name = stage_name
-        self.prometheus = get_metrics()
         self.metrics = metrics
         self.logger = logger
         self.start_time = 0.0
@@ -323,22 +313,14 @@ class StageProfiler:
                 msg += f" ({round(available_memory, 2)} GB left)"
             self.logger.info(msg)
 
-        if (
-            (self.log_timing and self.metrics)
-            or self.log_stage_start_end
-            or self.prometheus is not None
-        ):
+        if (self.log_timing and self.metrics) or self.log_stage_start_end:
             self._maybe_sync_device()
             self.start_time = time.perf_counter()
 
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if not (
-            (self.log_timing and self.metrics)
-            or self.log_stage_start_end
-            or self.prometheus is not None
-        ):
+        if not ((self.log_timing and self.metrics) or self.log_stage_start_end):
             return False
 
         self._maybe_sync_device()
@@ -358,9 +340,6 @@ class StageProfiler:
             self.logger.info(
                 f"[{self.stage_name}] finished in {execution_time_s:.4f} seconds",
             )
-
-        if self.prometheus is not None:
-            self.prometheus.observe_stage(self.stage_name, execution_time_s)
 
         if self.log_timing and self.metrics:
             if self._should_record_as_step():
@@ -429,11 +408,8 @@ class PerformanceLogger:
         try:
             abs_path = os.path.abspath(file_path)
             os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-            # readers poll for this file: never let them see a partial write
-            tmp_path = f"{abs_path}.{os.getpid()}.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            with open(abs_path, "w", encoding="utf-8") as f:
                 json.dump(report, f, indent=2)
-            os.replace(tmp_path, abs_path)
             logger.info(f"Metrics dumped to: {CYAN}{abs_path}{RESET}")
         except IOError as e:
             logger.error(f"Failed to dump metrics to {abs_path}: {e}")
@@ -442,7 +418,7 @@ class PerformanceLogger:
     def log_request_summary(
         cls,
         metrics: "RequestMetrics",
-        tag: str = "pipeline_stage_metrics",
+        tag: str = "total_inference_time",
     ):
         """logs the stage metrics and total duration for a completed request
         to the performance_log file.
@@ -450,11 +426,7 @@ class PerformanceLogger:
         Note that this accords to the time spent internally in server, postprocess is not included
         """
         formatted_stages = [
-            {
-                "name": name,
-                "execution_time_ms": duration_ms,
-                "is_denoising": name in metrics.denoising_stages,
-            }
+            {"name": name, "execution_time_ms": duration_ms}
             for name, duration_ms in metrics.stages.items()
         ]
 
@@ -466,7 +438,7 @@ class PerformanceLogger:
         record = RequestPerfRecord(
             metrics.request_id,
             commit_hash=get_git_commit_hash(),
-            tag=tag,
+            tag="pipeline_stage_metrics",
             stages=formatted_stages,
             steps=metrics.steps,
             total_duration_ms=metrics.total_duration_ms,

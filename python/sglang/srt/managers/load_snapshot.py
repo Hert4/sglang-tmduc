@@ -53,11 +53,7 @@ import msgspec.structs
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel, get_serving
-from sglang.srt.utils.network import (
-    is_zmq_endpoint_ipv6,
-    restrict_zmq_peers,
-    zmq_connect,
-)
+from sglang.srt.utils.network import is_zmq_endpoint_ipv6
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +71,7 @@ def should_use_zmq() -> bool:
     ``SGLANG_LOAD_SNAPSHOT_USE_ZMQ`` forces zmq mode for testing.
     """
     return (
-        get_parallel().attn_dp_enabled and get_parallel().nnodes > 1
+        get_parallel().enable_dp_attention and get_parallel().nnodes > 1
     ) or envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get()
 
 
@@ -124,10 +120,10 @@ def zmq_reader_owner(caller: str) -> bool:
         return False
     if caller == "DataParallelController":
         return (
-            get_parallel().num_dp_ranks > 1
+            get_parallel().dp_size > 1
             and get_parallel().load_balance_method.lower() in _LOAD_AWARE_METHODS
         )
-    if get_parallel().num_dp_ranks > 1 and (
+    if get_parallel().dp_size > 1 and (
         get_parallel().load_balance_method.lower() in _LOAD_AWARE_METHODS
     ):
         return False
@@ -206,7 +202,6 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # num_total_tokens minus tokens still awaiting a KV transfer (equal to it
     # outside disaggregated decode).
     num_active_tokens: int = 0
-    num_prealloc_ready_tokens: int = 0
     max_total_num_tokens: int = 0
     max_running_requests: int = 0
     token_usage: float = 0.0
@@ -405,7 +400,7 @@ class ZmqLoadSnapshotWriter:
             self._socket.setsockopt(_zmq.IPV6, 1)
         self._socket.setsockopt(_zmq.LINGER, 0)
         self._socket.setsockopt(_zmq.CONFLATE, 1)
-        zmq_connect(self._socket, endpoint)
+        self._socket.connect(endpoint)
 
     def write(self, snapshot: LoadSnapshot) -> None:
         if snapshot.dp_rank != self.dp_rank:
@@ -545,8 +540,6 @@ class ZmqShmLoadSnapshotReader:
             self._socket.setsockopt(_zmq.IPV6, 1)
         self._socket.setsockopt(_zmq.LINGER, 0)
         self._socket.setsockopt(_zmq.CONFLATE, 1)
-        if endpoint.startswith("tcp://"):
-            restrict_zmq_peers(self._ctx, self._socket)
         self._socket.bind(endpoint)
 
         self._endpoint = endpoint
@@ -665,9 +658,9 @@ def create_load_snapshot_reader(port_args, caller: str):
             ``"MultiTokenizerRouter"`` -- determines who binds the zmq PULL
             socket when zmq mode is active.
     """
-    num_dp_ranks = get_parallel().num_dp_ranks
+    dp_size = get_parallel().dp_size
     if zmq_reader_owner(caller):
         return ZmqShmLoadSnapshotReader(
-            _zmq_addr_for(port_args), shm_path_for(port_args.instance_id), num_dp_ranks
+            _zmq_addr_for(port_args), shm_path_for(port_args.instance_id), dp_size
         )
-    return ShmLoadSnapshotReader(shm_path_for(port_args.instance_id), num_dp_ranks)
+    return ShmLoadSnapshotReader(shm_path_for(port_args.instance_id), dp_size)

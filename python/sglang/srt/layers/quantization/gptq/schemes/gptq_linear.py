@@ -29,10 +29,11 @@ class GPTQLinearScheme(GPTQLinearSchemeBase):
         self.kernel = self._init_kernel(quant_config)
 
     def _init_kernel(self, quant_config: GPTQConfig):
-        raise RuntimeError(
-            "The non-Marlin GPTQ CUDA kernel has been removed. Use "
-            "quantization='gptq_marlin' (or a Marlin-compatible checkpoint) instead."
+        from sglang.srt.hardware_backend.gpu.quantization.gptq_kernels import (
+            GPTQLinearKernel,
         )
+
+        return GPTQLinearKernel(quant_config)
 
     def create_weights(
         self,

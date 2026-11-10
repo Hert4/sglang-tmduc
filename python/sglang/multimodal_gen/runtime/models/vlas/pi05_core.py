@@ -90,14 +90,6 @@ def layernorm_forward(
     return layernorm(x)
 
 
-def linear_compute_dtype(module: nn.Module) -> torch.dtype:
-    return (
-        torch.bfloat16
-        if module.weight.dtype == torch.float8_e4m3fn
-        else module.weight.dtype
-    )
-
-
 def linear_forward(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
     output = module(x)
     return output[0] if isinstance(output, tuple) else output
@@ -125,6 +117,7 @@ class PiGemmaRMSNorm(nn.Module):
         super().__init__()
         self.eps = eps
         self.dim = dim
+        self.cond_dim = cond_dim
         if cond_dim is None:
             self.weight = nn.Parameter(torch.zeros(dim))
             self.dense = None
@@ -160,7 +153,6 @@ class PiGemmaRMSNorm(nn.Module):
 class PiGemmaMLP(nn.Module):
     def __init__(self, config: GemmaConfig, *, tensor_parallel: bool = False):
         super().__init__()
-        self.config = config
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
         self.tensor_parallel = tensor_parallel
@@ -194,10 +186,7 @@ class PiGemmaMLP(nn.Module):
 
     @property
     def projection_dtype(self) -> torch.dtype:
-        dtype = self.gate_up_proj.weight.dtype
-        if dtype == torch.float8_e4m3fn:
-            return config_compute_dtype(self.config) or torch.bfloat16
-        return dtype
+        return self.gate_up_proj.weight.dtype
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = linear_forward(self.gate_up_proj, x)
@@ -349,10 +338,7 @@ class PiGemmaAttention(nn.Module):
 
     @property
     def projection_dtype(self) -> torch.dtype:
-        dtype = self.qkv_proj.weight.dtype
-        if dtype == torch.float8_e4m3fn:
-            return config_compute_dtype(self.config) or torch.bfloat16
-        return dtype
+        return self.qkv_proj.weight.dtype
 
     def project_qkv(
         self,
@@ -1226,6 +1212,21 @@ class Pi05CoreModel(nn.Module):
             persistent=False,
         )
 
+    def retain_runtime_components(
+        self,
+        role: Literal["all", "prefix", "action", "idle"],
+    ) -> None:
+        if role == "all":
+            return
+        if role in ("prefix", "idle"):
+            self.paligemma_with_expert.gemma_expert = None
+            self.action_in_proj = None
+            self.action_out_proj = None
+            self.time_mlp_in = None
+            self.time_mlp_out = None
+        if role in ("action", "idle"):
+            self.paligemma_with_expert.paligemma = None
+
     def prepare_attention_masks_4d(
         self,
         att_2d_masks: torch.Tensor,
@@ -1297,7 +1298,7 @@ class Pi05CoreModel(nn.Module):
             scaling=self._time_embedding_scaling,
         )
         action_emb = self.action_in_proj(
-            noisy_actions.to(dtype=linear_compute_dtype(self.action_in_proj))
+            noisy_actions.to(dtype=self.action_in_proj.weight.dtype)
         )
         time_emb = time_emb.to(dtype=self.time_mlp_in.weight.dtype)
         time_emb = self.time_mlp_in(time_emb)
@@ -1491,5 +1492,5 @@ class Pi05CoreModel(nn.Module):
             )
         suffix_out = outputs_embeds[1][:, -x_t.shape[1] :]
         return self.action_out_proj(
-            suffix_out.to(dtype=linear_compute_dtype(self.action_out_proj))
+            suffix_out.to(dtype=self.action_out_proj.weight.dtype)
         ).to(dtype=torch.float32)

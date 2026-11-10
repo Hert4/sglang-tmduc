@@ -10,23 +10,6 @@ import torch
 BUF = None  # [token, so head] diem probe cua forward hien tai; None = tat
 
 
-def maybe_install(model, *, spec_algorithm) -> None:
-    """Cai probe guard khi co --probe-guard-heads (goi tu ModelRunner sau khi load model)."""
-    from sglang.srt.model_executor.forward_batch_info import (
-        get_server_return_hidden_states_mode,
-    )
-    from sglang.srt.runtime_context import get_serving
-
-    heads = get_serving().probe_guard_heads
-    if not heads:
-        return
-    assert spec_algorithm.is_none(), "probe guard khong chay cung speculative decoding"
-    assert (
-        get_server_return_hidden_states_mode().is_full()
-    ), "probe guard can --enable-return-hidden-states"
-    install(model, heads)
-
-
 def install(model, paths):
     global BUF
     heads = [np.load(p) for p in paths.split(",")]

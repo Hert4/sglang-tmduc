@@ -56,11 +56,11 @@ class TestBasicSanityEagle3(
                 "1",
                 "--speculative-num-draft-tokens",
                 "2",
-                "--cuda-graph-max-bs-decode",
+                "--cuda-graph-max-bs",
                 "4",
                 "--mem-fraction-static",
                 "0.7",
-                "--cuda-graph-backend-prefill=disabled",
+                "--disable-piecewise-cuda-graph",
             ],
         )
 

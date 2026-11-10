@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.utils import masks_like
 
 
 def should_apply_wan_ti2v(batch: Req, server_args: ServerArgs) -> bool:
@@ -64,8 +65,7 @@ def prepare_wan_ti2v_latents(
     assert latent_model_input.ndim == 5
 
     latent_for_mask = latent_model_input.squeeze(0)
-    reserved_frames_masks = [torch.ones_like(latent_for_mask)]
-    reserved_frames_masks[0][:, 0] = 0
+    _, reserved_frames_masks = masks_like([latent_for_mask], zero=True)
     reserved_frames_mask = reserved_frames_masks[0].unsqueeze(0)
 
     latents = (
@@ -155,8 +155,7 @@ def expand_wan_ti2v_timestep(
 
     local_seq_len = _get_wan_ti2v_local_seq_len(batch, seq_len, patch_size)
 
-    # every rank expands its own mask shard so all ranks see the same rounded t
-    if reserved_frames_mask is not None:
+    if get_sp_parallel_rank() == 0 and reserved_frames_mask is not None:
         temp_ts = (reserved_frames_mask[0][:, ::2, ::2] * t_device_rounded).flatten()
         temp_ts = torch.cat(
             [

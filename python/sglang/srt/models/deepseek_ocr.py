@@ -22,7 +22,6 @@
 import copy
 import logging
 import math
-from array import array
 from functools import partial
 from typing import Iterable, List, Optional, Set, Tuple, Type, TypeAlias, Union
 
@@ -32,11 +31,11 @@ import transformers
 from torch import Tensor, nn
 from transformers.models.vitdet.modeling_vitdet import get_rel_pos
 
-from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config, is_ocr2_config
+from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
+    MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
-    pad_mm_tokens,
 )
 from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -44,7 +43,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek import DeepseekForCausalLM
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM, DeepseekV3ForCausalLM
 from sglang.srt.models.transformers import maybe_prefix
-from sglang.srt.utils import cpu_has_amx_support, get_compiler_backend, is_cpu
+from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -184,6 +183,7 @@ def merge_multimodal_embeddings(
 
 
 class MlpProjector(nn.Module):
+
     def __init__(
         self,
         projector_type,
@@ -458,9 +458,9 @@ class Attention(nn.Module):
 
         self.use_rel_pos = use_rel_pos
         if self.use_rel_pos:
-            assert input_size is not None, (
-                "Input size must be provided if using relative positional encoding."
-            )
+            assert (
+                input_size is not None
+            ), "Input size must be provided if using relative positional encoding."
             # initialize relative positional embeddings
             self.rel_pos_h = nn.Parameter(torch.zeros(2 * input_size[0] - 1, head_dim))
             self.rel_pos_w = nn.Parameter(torch.zeros(2 * input_size[1] - 1, head_dim))
@@ -832,7 +832,7 @@ def _build_sam(
     )
     image_encoder.eval()
     if checkpoint is not None:
-        state_dict = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        state_dict = torch.load(checkpoint)
         image_encoder.load_state_dict(
             {k[30:]: v for k, v in state_dict.items() if "vision_tower_high" in k},
             strict=True,
@@ -958,6 +958,7 @@ class NoTPAttention(torch.nn.Module):
         xqkv = xqkv.view(bsz, seqlen, 3, self.num_heads, self.head_dim)
 
         if self.use_flash_attention:
+
             xq, xk, xv = torch.split(xqkv, 1, dim=2)
             xq = xq.squeeze(2)
             xk = xk.squeeze(2)
@@ -989,7 +990,7 @@ class NoTPAttention(torch.nn.Module):
         return output
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend())
+@torch.jit.script
 def quick_gelu(x):
     return x * torch.sigmoid(1.702 * x)
 
@@ -1416,37 +1417,31 @@ def build_qwen2_decoder_as_encoder(
         max_query=max_query,
     )
     if checkpoint is not None:
-        state_dict = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        state_dict = torch.load(checkpoint)
         decoder_as_encoder.load_state_dict(state_dict, strict=True)
     return decoder_as_encoder
 
 
-def _fused_moe_text_config(hf_config):
-    """Return the nested fusable MoE config, or None for other branches."""
-    text_config = hf_config.text_config
-    if is_ocr2_config(hf_config) or not (
-        text_config.topk_method == "noaux_tc" or text_config.use_mla
-    ):
-        return None
-    return text_config
+def _is_ocr2(config: DeepseekVLV2Config) -> bool:
+    return (
+        str(getattr(config.vision_config, "model_name", "")).lower() == "deepencoderv2"
+        or getattr(config.projector_config, "input_dim", None) == 896
+    )
 
 
 class DeepseekOCRForCausalLM(nn.Module):
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
-        text_config = _fused_moe_text_config(hf_config)
-        if text_config is None:
+        text_config = hf_config.text_config
+        if _is_ocr2(hf_config) or not (
+            text_config.topk_method == "noaux_tc" or text_config.use_mla
+        ):
+            # Those branches build the dense DeepseekForCausalLM, which has no
+            # shared experts to fuse.
             return None
         return DeepseekV2ForCausalLM.shared_experts_fusion_disable_reason(
             text_config, quant_config
         )
-
-    @staticmethod
-    def num_fusable_shared_experts(hf_config) -> int:
-        text_config = _fused_moe_text_config(hf_config)
-        if text_config is None:
-            return 0
-        return DeepseekV2ForCausalLM.num_fusable_shared_experts(text_config)
 
     def __init__(
         self,
@@ -1462,7 +1457,7 @@ class DeepseekOCRForCausalLM(nn.Module):
         self.vision_config = config.vision_config
         self.projector_config = config.projector_config
         self.text_config = config.text_config
-        self.is_ocr2 = is_ocr2_config(config)
+        self.is_ocr2 = _is_ocr2(config)
         n_embed = getattr(self.projector_config, "n_embed", 1280)
 
         self.tile_tag = config.tile_tag
@@ -1607,7 +1602,7 @@ class DeepseekOCRForCausalLM(nn.Module):
         if pixel_values is not None:
             if not isinstance(pixel_values, (torch.Tensor, list)):
                 raise ValueError(
-                    f"Incorrect type of pixel values. Got type: {type(pixel_values)}"
+                    "Incorrect type of pixel values. " f"Got type: {type(pixel_values)}"
                 )
 
             if not isinstance(images_spatial_crop, (torch.Tensor, list)):
@@ -1618,7 +1613,7 @@ class DeepseekOCRForCausalLM(nn.Module):
 
             if not isinstance(images_crop, (torch.Tensor, list)):
                 raise ValueError(
-                    f"Incorrect type of image crop. Got type: {type(images_crop)}"
+                    "Incorrect type of image crop. " f"Got type: {type(images_crop)}"
                 )
 
             return [pixel_values, images_crop, images_spatial_crop]
@@ -1776,8 +1771,9 @@ class DeepseekOCRForCausalLM(nn.Module):
 
         return inputs_embeds
 
-    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
-        return pad_mm_tokens(input_ids, mm_inputs)
+    def pad_input_ids(self, input_ids: List[int], mm_inputs: MultimodalInputs):
+        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
+        return pattern.pad_input_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         vision_embeddings = self._process_image_input(items)

@@ -210,11 +210,15 @@ def _get_host_id() -> str:
 def process_tracing_init(
     otlp_endpoint, server_name, trace_modules: Optional[str] = None
 ):
-    """Initialize OpenTelemetry for this process. Idempotent."""
     global opentelemetry_initialized
     global get_cur_time_ns
     global tracer
     global global_trace_modules
+
+    if trace_modules is not None:
+        global_trace_modules = [
+            module.strip() for module in trace_modules.split(",") if module.strip()
+        ]
 
     if not opentelemetry_imported:
         opentelemetry_initialized = False
@@ -222,21 +226,10 @@ def process_tracing_init(
             "opentelemetry package is not installed!!! Please not enable tracing or install opentelemetry"
         )
 
-    if opentelemetry_initialized:
-        return
-
-    if trace_modules is not None:
-        global_trace_modules = [
-            module.strip() for module in trace_modules.split(",") if module.strip()
-        ]
-
     try:
-        # Priority: explicit server_name > OTEL_SERVICE_NAME > "sglang"
-        service_name = server_name or os.getenv("OTEL_SERVICE_NAME", "sglang")
-
         resource = Resource.create(
             attributes={
-                SERVICE_NAME: service_name,
+                SERVICE_NAME: server_name,
             }
         )
         tracer_provider = TracerProvider(
@@ -266,16 +259,11 @@ def process_tracing_init(
     if envs.SGLANG_TRACE_ASYNC.get():
         from sglang.srt.observability.trace_async import start_trace_exporter
 
-        start_trace_exporter(otlp_endpoint, service_name, trace_modules=trace_modules)
+        start_trace_exporter(otlp_endpoint, server_name, trace_modules=trace_modules)
 
 
 def get_global_tracing_enabled():
     return opentelemetry_initialized
-
-
-def fastapi_telemetry_disabled_kwargs() -> Dict[str, Any]:
-    # FastAPI traces every request under process_tracing_init's provider by default.
-    return {"telemetry": {"tracing": False, "metrics": False, "logs": False}}
 
 
 def get_otlp_span_exporter(endpoint):

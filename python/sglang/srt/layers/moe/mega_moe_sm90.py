@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -23,6 +23,8 @@ from sglang.srt.models.deepseek_common.utils import _device_sm
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
+
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
 
 def is_sm90_fp8_mega_moe_available(experts) -> bool:
@@ -40,18 +42,19 @@ def is_sm90_fp8_mega_moe_available(experts) -> bool:
 
 
 def run_sm90_mega_routed(
-    experts,
+    moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     buf: SymmBuffer,
     num_tokens: int,
-    *,
-    hidden_size: int,
-    activation_clamp: Optional[float] = None,
-    routed_scaling_factor: float = 1.0,
 ) -> torch.Tensor:
     import deep_gemm
+
+    if moe.experts.should_fuse_routed_scaling_factor_in_topk:
+        routed_scaling_factor = 1.0
+    else:
+        routed_scaling_factor = float(moe.routed_scaling_factor)
 
     deep_gemm.mega_moe_pre_dispatch_sm90(
         hidden_states,
@@ -67,18 +70,18 @@ def run_sm90_mega_routed(
     )
 
     y = torch.empty(
-        (max(num_tokens, 1), hidden_size),
+        (max(num_tokens, 1), moe.config.hidden_size),
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
     deep_gemm.fp8_mega_moe(
         y,
-        experts.mega_l1_weights,
-        experts.mega_l2_weights,
+        moe.experts.mega_l1_weights,
+        moe.experts.mega_l2_weights,
         buf,
         recipe=(128, 128, 128),
         activation="swiglu",
-        activation_clamp=activation_clamp,
+        activation_clamp=getattr(moe.config, "swiglu_limit", None),
         fast_math=True,
     )
     y = y[:num_tokens]
@@ -111,7 +114,8 @@ def build_sm90_mega_moe_experts_weights(experts) -> None:
     scale_group_mn, scale_group_k = 128, 128
 
     assert k1 % scale_group_k == 0 and k2 % scale_group_k == 0, (
-        f"invalid SM90 mega-moe K/group_size: k1={k1}, k2={k2}, group_k={scale_group_k}"
+        f"invalid SM90 mega-moe K/group_size: k1={k1}, k2={k2}, "
+        f"group_k={scale_group_k}"
     )
     expected_n_groups_1 = (n1 + scale_group_mn - 1) // scale_group_mn
     expected_n_groups_2 = (n2 + scale_group_mn - 1) // scale_group_mn

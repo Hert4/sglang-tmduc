@@ -66,7 +66,7 @@ class TestVLMPiecewiseCudaGraph(CustomTestCase):
         os.makedirs(output_path, exist_ok=True)
 
         # -------- compose --model_args --------
-        model_args = f'model_version="{model_version}",tp={tp}'
+        model_args = f'model_version="{model_version}",' f"tp={tp}"
 
         # -------- build command list --------
         cmd = [
@@ -135,11 +135,11 @@ class TestVLMPiecewiseCudaGraph(CustomTestCase):
                 api_key=self.api_key,
                 other_args=[
                     "--trust-remote-code",
-                    "--cuda-graph-max-bs-prefill",
+                    "--piecewise-cuda-graph-max-tokens",
                     "8192",
-                    "--cuda-graph-backend-prefill=tc_piecewise",
+                    "--enforce-piecewise-cuda-graph",
                     "--tp=8",
-                    "--cuda-graph-tc-compiler=eager",
+                    "--piecewise-cuda-graph-compiler=eager",
                     "--disable-radix-cache",
                     "--log-level",
                     log_level,

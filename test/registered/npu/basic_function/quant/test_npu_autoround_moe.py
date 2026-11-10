@@ -29,6 +29,7 @@ TEST_MODEL_MATRIX = {
 
 
 class TestAscendAutoRoundMoE(CustomTestCase):
+
     @classmethod
     def setUpClass(cls):
         cls.models = TEST_MODEL_MATRIX.keys()
@@ -68,7 +69,7 @@ class TestAscendAutoRoundMoE(CustomTestCase):
                             num_questions=1319,
                             max_new_tokens=512,
                             parallel=128,
-                            host=self.url.hostname,
+                            host=f"http://{self.url.hostname}",
                             port=int(self.url.port),
                         )
 

@@ -1,12 +1,13 @@
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=142, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=99, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=300, suite="stage-b-test-1-gpu-small-amd")
 
+import subprocess
 import time
 import unittest
 
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, kill_process_tree
 from sglang.test.kits.eval_accuracy_kit import MMLUMixin
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST,
@@ -14,7 +15,6 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
-    terminate_and_kill_process_tree,
 )
 
 _is_hip = is_hip()
@@ -37,21 +37,26 @@ class TestHiCache(CustomTestCase, MMLUMixin):
                 "--enable-hierarchical-cache",
                 "--mem-fraction-static",
                 0.7,
-                # No fixed host-pool size on CUDA: the default ratio is
-                # reduced to fit the runner's memory (and cgroup limit), where
-                # a fixed 100 GB OOM-killed the server on smaller runners.
-                *(["--hicache-size", 200] if _is_hip else []),
+                "--hicache-size",
+                100 if not _is_hip else 200,
                 "--page-size",
                 "64",
                 "--hicache-storage-backend",
                 "file",
             ],
-            env={"SGLANG_ENABLE_RANK_CONSENSUS_CHECKER": "1"},
         )
 
     @classmethod
     def tearDownClass(cls):
-        terminate_and_kill_process_tree(cls.process)
+        # Graceful stop first so the server unregisters its large pinned host KV
+        # pool in userspace; a bare SIGKILL leaves the kernel to unpin it during
+        # reclaim, holding GPU memory long enough to fail the next test.
+        cls.process.terminate()
+        try:
+            cls.process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            pass
+        kill_process_tree(cls.process.pid)
         time.sleep(5)
 
 

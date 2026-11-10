@@ -7,7 +7,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import GLM_4_6V_FLASH_MOD
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(
-    est_time=4800,
+    est_time=3600,
     suite="",
     nightly=True,
     disabled="performance testcase",
@@ -41,7 +41,7 @@ OTHER_ARGS = [
     "--trust-remote-code",
     "--mem-fraction-static",
     0.5,
-    "--cuda-graph-bs-decode",
+    "--cuda-graph-bs",
     1,
     2,
     4,

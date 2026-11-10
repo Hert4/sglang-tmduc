@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+# KDA provenance: optimized by Codex and Kimi K3 agents through KDA-1.5.
+# Task: https://github.com/radixark/KDA-1.5/pull/4 @
+# 414ce456e14ae8546f77d9356d2c4d955c5bb7f1.
+# Winning submission: b4181149c8884ddb.
 
 from __future__ import annotations
 
@@ -72,7 +76,10 @@ def qwen38_qsa_sm121(
     from .kernel import qwen38_qsa_sm121 as run_kernel
 
     if not _logged_fast_path:
-        logger.info("Using the Codex/Kimi K3 KDA Qwen3.8 QSA kernel on SM121")
+        logger.info(
+            "Using the Codex/Kimi K3 KDA Qwen3.8 QSA kernel on SM121 "
+            "(radixark/KDA-1.5#4, submission b4181149c8884ddb)"
+        )
         _logged_fast_path = True
     return run_kernel(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale)
 

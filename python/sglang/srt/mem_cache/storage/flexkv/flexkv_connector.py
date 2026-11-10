@@ -2,7 +2,7 @@
 
 The public surface is small (see "Public API" below). The class owns:
 
-* the FlexKV ``KVManager`` (server-client mode when ``num_dp_ranks > 1`` or
+* the FlexKV ``KVManager`` (server-client mode when ``dp_size > 1`` or
   multi-instance; in-process otherwise — handled by FlexKV itself);
 * the per-rank ``KVTPClient`` that registers this rank's GPU KV cache
   with the FlexKV TransferManager;
@@ -35,7 +35,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
-from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.storage.flexkv.flexkv_comm import (
     CMD_LAYERWISE,
     CMD_PUT_META,
@@ -220,20 +219,14 @@ class FlexKVConnector:
 
         # 10. Per-rank in-flight tracking.
         # Loads
-        self._pending_lookups: Dict[
-            CacheRequestHandle, int
-        ] = {}  # handle -> fkv_task_id
-        self._inflight_loads: Dict[int, int] = {}  # producer_id -> task id
+        self._pending_lookups: Dict[str, int] = {}  # rid -> fkv_task_id
+        self._inflight_loads: Dict[int, int] = {}  # producer_id -> rid hashlike
         self._completed_layerwise: List[int] = []
         self._launched_load_tids: List[int] = []  # leader-only, for periodic drain
         # Stores
-        self._inflight_stores: Dict[
-            CacheRequestHandle, int
-        ] = {}  # handle -> fkv_task_id
+        self._inflight_stores: Dict[str, int] = {}  # rid -> fkv_task_id
         # Prefetches
-        self._ongoing_prefetches: Dict[
-            CacheRequestHandle, int
-        ] = {}  # handle -> fkv_task_id
+        self._ongoing_prefetches: Dict[str, int] = {}  # rid -> fkv_task_id
         self._prefetch_enabled = bool(
             self.cache_config.enable_ssd
             or self.cache_config.enable_remote
@@ -255,7 +248,7 @@ class FlexKVConnector:
         self,
         token_ids: List[int],
         token_mask: torch.Tensor,
-        handle: Optional[CacheRequestHandle] = None,
+        rid: Optional[str] = None,
     ) -> Tuple[int, int]:
         """Page-aligned prefix lookup against FlexKV.
 
@@ -263,8 +256,8 @@ class FlexKVConnector:
           token_ids: full token id sequence we'd like to check.
           token_mask: 1-D bool tensor or array, True for "this token is
             *not* already on GPU and is a candidate for load-back".
-          handle: if set and hit > 0, the held FlexKV task id is stashed
-            under this key so a later ``retrieve_kv(handle, slots)`` call
+          rid: if set and hit > 0, the held FlexKV task id is stashed
+            under this key so a later ``retrieve_kv(rid, slots)`` call
             can resolve it. If not set, the held task is cancelled when
             hit > 0 and the caller didn't ask to track it.
 
@@ -311,29 +304,29 @@ class FlexKVConnector:
             hit_length = aligned
 
         # Decide what to do with the held task. Three cases:
-        #   1. hit_length > 0 and handle given → stash for retrieve_kv later.
-        #   2. hit_length > 0 and handle is None → cancel; caller can't use it.
+        #   1. hit_length > 0 and rid given → stash for retrieve_kv later.
+        #   2. hit_length > 0 and rid is None → cancel; caller can't use it.
         #   3. hit_length == 0 → no work to do; FlexKV already marked the
         #      empty graph COMPLETED inside get_match, cancel would warn.
-        if hit_length > 0 and handle is not None and fkv_task_id >= 0:
-            self._pending_lookups[handle] = fkv_task_id
+        if hit_length > 0 and rid is not None and fkv_task_id >= 0:
+            self._pending_lookups[rid] = fkv_task_id
         elif hit_length > 0 and fkv_task_id >= 0 and self._sync_ctx.is_sync_leader:
             assert self.kv_manager is not None
             self.kv_manager.cancel([fkv_task_id])
 
         return fkv_task_id, hit_length
 
-    def release_pending(self, handle: CacheRequestHandle) -> None:
-        """Cancel the task held by an earlier ``lookup_kv(handle=...)`` that
+    def release_pending(self, rid: str) -> None:
+        """Cancel the task held by an earlier ``lookup_kv(rid=...)`` that
         won't be followed by a ``retrieve_kv`` (e.g. allocation failed)."""
-        fkv_task_id = self._pending_lookups.pop(handle, -1)
+        fkv_task_id = self._pending_lookups.pop(rid, -1)
         if fkv_task_id >= 0 and self._sync_ctx.is_sync_leader:
             assert self.kv_manager is not None
             self.kv_manager.cancel([fkv_task_id])
 
     def retrieve_kv(
         self,
-        handle: CacheRequestHandle,
+        rid: str,
         slot_mapping: torch.Tensor,
     ) -> int:
         """Synchronous load: ``launch`` + ``wait``.
@@ -342,7 +335,7 @@ class FlexKVConnector:
         responsible for having allocated ``slot_mapping`` of length
         equal to ``hit_length`` from a prior ``lookup_kv``.
         """
-        fkv_task_id = self._pending_lookups.pop(handle, -1)
+        fkv_task_id = self._pending_lookups.pop(rid, -1)
         if fkv_task_id < 0:
             return 0
 
@@ -378,7 +371,7 @@ class FlexKVConnector:
 
     def start_load_kv_layerwise(
         self,
-        handle: CacheRequestHandle,
+        rid: str,
         slot_mapping: torch.Tensor,
     ) -> Tuple[int, int]:
         """Layerwise load. Fires ``launch(layerwise_transfer=True)`` and
@@ -389,7 +382,7 @@ class FlexKVConnector:
             "start_load_kv_layerwise called but layerwise transfer is "
             "disabled. Set FLEXKV_ENABLE_LAYERWISE_TRANSFER=1."
         )
-        fkv_task_id = self._pending_lookups.pop(handle, -1)
+        fkv_task_id = self._pending_lookups.pop(rid, -1)
         if fkv_task_id < 0:
             return 0, -1
 
@@ -404,7 +397,8 @@ class FlexKVConnector:
             payload = self._sync_ctx.scatter_pp(None)
             if payload.get("cmd") != CMD_LAYERWISE:
                 raise RuntimeError(
-                    f"Tag mismatch: expected CMD_LAYERWISE, got {payload.get('cmd')}"
+                    f"Tag mismatch: expected CMD_LAYERWISE, got "
+                    f"{payload.get('cmd')}"
                 )
             producer_id = int(payload["counter_id"])
             self.layer_done_counter.register_task_with_explicit_counter_id(
@@ -457,7 +451,7 @@ class FlexKVConnector:
 
     def store_kv(
         self,
-        handle: CacheRequestHandle,
+        rid: str,
         token_ids: List[int],
         kv_indices: torch.Tensor,
     ) -> int:
@@ -514,7 +508,7 @@ class FlexKVConnector:
                     as_batch=False,
                     layerwise_transfer=False,
                 )
-                self._inflight_stores[handle] = fkv_task_id
+                self._inflight_stores[rid] = fkv_task_id
                 return fkv_task_id
             return -1
 
@@ -524,7 +518,7 @@ class FlexKVConnector:
             payload = self._sync_ctx.scatter_pp(None)
             if payload.get("cmd") != CMD_PUT_META:
                 raise RuntimeError(
-                    f"Tag mismatch: expected CMD_PUT_META, got {payload.get('cmd')}"
+                    f"Tag mismatch: expected CMD_PUT_META, got " f"{payload.get('cmd')}"
                 )
             fkv_task_id = int(payload["fkv_task_id"])
             mask_list = payload.get("unmatched_mask", [])
@@ -537,28 +531,28 @@ class FlexKVConnector:
                 filtered = kv_indices[unmatched_mask]
                 slot_mapping_cpu = self._to_cpu_int64(filtered)
                 self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu)
-                self._inflight_stores[handle] = fkv_task_id
+                self._inflight_stores[rid] = fkv_task_id
         return fkv_task_id
 
-    def check_completed_stores(self) -> List[CacheRequestHandle]:
-        """Return request handles whose stores have completed since the last call."""
-        completed_handles: List[CacheRequestHandle] = []
+    def check_completed_stores(self) -> List[str]:
+        """Return rids whose stores have completed since the last call."""
+        completed_rids: List[str] = []
         completed_dict: Dict[int, Any] = {}
 
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             if self._inflight_stores:
-                fk_to_handle = {v: k for k, v in self._inflight_stores.items()}
+                fk_to_rid = {v: k for k, v in self._inflight_stores.items()}
                 try:
                     completed_dict = self.kv_manager.try_wait(
-                        task_ids=list(fk_to_handle.keys())
+                        task_ids=list(fk_to_rid.keys())
                     )
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("[FlexKV] check_completed_stores: %s", exc)
                     completed_dict = {}
                 for fk_tid in completed_dict:
-                    handle = fk_to_handle[fk_tid]
-                    completed_handles.append(handle)
-                    self._inflight_stores.pop(handle, None)
+                    rid = fk_to_rid[fk_tid]
+                    completed_rids.append(rid)
+                    self._inflight_stores.pop(rid, None)
 
         if self._sync_ctx.is_pp_sender:
             self._sync_ctx.scatter_pp(
@@ -576,23 +570,39 @@ class FlexKVConnector:
                 )
             fk_ids = payload.get("completed_fk_ids", [])
             if fk_ids and self._inflight_stores:
-                fk_to_handle = {v: k for k, v in self._inflight_stores.items()}
+                fk_to_rid = {v: k for k, v in self._inflight_stores.items()}
                 for fk_tid in fk_ids:
-                    if fk_tid in fk_to_handle:
-                        handle = fk_to_handle[fk_tid]
-                        completed_handles.append(handle)
-                        self._inflight_stores.pop(handle, None)
+                    if fk_tid in fk_to_rid:
+                        rid = fk_to_rid[fk_tid]
+                        completed_rids.append(rid)
+                        self._inflight_stores.pop(rid, None)
 
         if self._sync_ctx.needs_sync:
-            completed_handles = self._sync_ctx.scatter(completed_handles)
-        return completed_handles
+            completed_rids = self._sync_ctx.scatter(completed_rids)
+        return completed_rids
+
+    def wait_store(self, rid: str, timeout: float = 30.0) -> bool:
+        """Block until a single store task identified by ``rid`` finishes."""
+        fkv_task_id = self._inflight_stores.pop(rid, -1)
+        if fkv_task_id < 0:
+            return True
+        if not self._sync_ctx.is_sync_leader or self.kv_manager is None:
+            return True
+        try:
+            resp = self.kv_manager.wait([fkv_task_id], timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[FlexKV] wait_store: %s", exc)
+            return False
+        return (
+            fkv_task_id in resp and resp[fkv_task_id].status == KVResponseStatus.SUCCESS
+        )
 
     # ------------------------------------------------------------------
     # Public API — prefetch
     # ------------------------------------------------------------------
 
-    def prefetch_async(self, handle: CacheRequestHandle, token_ids: List[int]) -> int:
-        if not self._prefetch_enabled:
+    def prefetch_async(self, rid: str, token_ids: List[int]) -> int:
+        if not self._prefetch_enabled or not rid:
             return -1
         task_id = -1
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
@@ -607,13 +617,13 @@ class FlexKVConnector:
             payload = self._sync_ctx.scatter({"task_id": task_id})
             task_id = payload["task_id"]
         if task_id >= 0:
-            self._ongoing_prefetches[handle] = task_id
+            self._ongoing_prefetches[rid] = task_id
         return task_id
 
-    def check_prefetch_progress(self, handle: CacheRequestHandle) -> bool:
+    def check_prefetch_progress(self, rid: str) -> bool:
         if not self._prefetch_enabled:
             return True
-        task_id = self._ongoing_prefetches.get(handle, -1)
+        task_id = self._ongoing_prefetches.get(rid, -1)
         if task_id < 0:
             return True
         done = False
@@ -628,14 +638,14 @@ class FlexKVConnector:
             payload = self._sync_ctx.scatter({"done": done})
             done = payload["done"]
         if done:
-            self._ongoing_prefetches.pop(handle, None)
+            self._ongoing_prefetches.pop(rid, None)
         return done
 
-    def cancel_prefetch(self, handle: CacheRequestHandle) -> None:
-        self._pending_lookups.pop(handle, None)
+    def cancel_prefetch(self, rid: str) -> None:
+        self._pending_lookups.pop(rid, None)
         # FlexKV doesn't currently support prefetch cancellation, but
         # we still drop our tracking entry.
-        self._ongoing_prefetches.pop(handle, None)
+        self._ongoing_prefetches.pop(rid, None)
 
     # ------------------------------------------------------------------
     # Layerwise transfer hooks
@@ -748,7 +758,7 @@ class FlexKVConnector:
                     raise
                 if attempt % 30 == 0:
                     logger.info(
-                        "[FlexKV] GPU register retry %s attempt=%d/%d error=%s",
+                        "[FlexKV] GPU register retry %s attempt=%d/%d " "error=%s",
                         self._label,
                         attempt + 1,
                         max_retries,
@@ -762,9 +772,9 @@ class FlexKVConnector:
         indexer_buffers: Optional[List[torch.Tensor]] = None,
     ) -> None:
         assert len(kv_caches) > 0
-        assert kv_caches[0].ndim == 3, (
-            f"Expected 3D KV cache tensor, got shape={kv_caches[0].shape}"
-        )
+        assert (
+            kv_caches[0].ndim == 3
+        ), f"Expected 3D KV cache tensor, got shape={kv_caches[0].shape}"
 
         is_mla = self.model_config.use_mla
         num_blocks, num_kv_heads, head_size = kv_caches[0].shape
@@ -886,7 +896,8 @@ class FlexKVConnector:
                     ) from exc
                 if not ack or ack[0] != 1:
                     raise RuntimeError(
-                        f"FlexKV layerwise worker NACK'd eventfd transfer (ack={ack!r})"
+                        f"FlexKV layerwise worker NACK'd eventfd transfer "
+                        f"(ack={ack!r})"
                     )
                 logger.info(
                     "[FlexKV] Eventfd handshake complete %s counters=%d layers=%d",

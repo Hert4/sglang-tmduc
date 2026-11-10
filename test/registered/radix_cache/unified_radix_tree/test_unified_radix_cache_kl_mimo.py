@@ -3,6 +3,7 @@
 import random
 import unittest
 
+from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kl_test_utils import (
     _extract_output_logprobs,
@@ -15,7 +16,6 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
-    terminate_and_kill_process_tree,
 )
 
 MIMO_MODEL = "XiaomiMiMo/MiMo-V2.5"
@@ -54,8 +54,9 @@ class TestUnifiedMiMoHiCacheLoadBackKL(CustomTestCase):
                 "--enable-multimodal",
                 "--tp",
                 "8",
-                "--attn-dp-size",
+                "--dp",
                 "2",
+                "--enable-dp-attention",
                 "--mm-enable-dp-encoder",
                 "--attention-backend",
                 "fa3",
@@ -89,14 +90,14 @@ class TestUnifiedMiMoHiCacheLoadBackKL(CustomTestCase):
                 "page_first",
             ],
             env={
-                "SGLANG_ENABLE_RANK_CONSENSUS_CHECKER": "1",
+                "SGLANG_ENABLE_UNIFIED_RADIX_TREE": "1",
                 "SGLANG_USE_CUDA_IPC_TRANSPORT": "1",
             },
         )
 
     @classmethod
     def tearDownClass(cls):
-        terminate_and_kill_process_tree(cls.process, wait_timeout=60)
+        kill_process_tree(cls.process.pid)
 
     @classmethod
     def _prompt(cls, seed: int) -> list[int]:

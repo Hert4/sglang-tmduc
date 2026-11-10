@@ -34,6 +34,7 @@ CONVS = [
 
 
 class TestRewardModels(CustomTestCase):
+
     @classmethod
     def setUpClass(cls):
         mp.set_start_method("spawn", force=True)
@@ -69,9 +70,9 @@ class TestRewardModels(CustomTestCase):
         logger.info(f"{hf_scores=}")
         logger.info(f"{srt_scores=}")
 
-        assert torch.all(abs(hf_scores - srt_scores) < tolerance), (
-            "reward scores are not all close"
-        )
+        assert torch.all(
+            abs(hf_scores - srt_scores) < tolerance
+        ), "reward scores are not all close"
 
     def test_reward_scores(self):
         for model, tp_size, tolerance in MODELS:

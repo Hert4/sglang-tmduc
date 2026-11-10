@@ -24,7 +24,7 @@ class TestGraniteMoeHybridExtraBuffer(
     other_args = [
         "--mem-fraction-static",
         "0.8",
-        "--mamba-radix-cache-strategy",
+        "--mamba-scheduler-strategy",
         "extra_buffer",
     ]
 

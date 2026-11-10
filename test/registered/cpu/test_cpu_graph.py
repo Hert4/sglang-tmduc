@@ -1,3 +1,8 @@
+"""
+Usage:
+python3 -m unittest test_cpu_graph.TestCPUGraph.test_mmlu_torch_compile_cpu
+"""
+
 import copy
 import os
 import unittest
@@ -5,7 +10,7 @@ from types import SimpleNamespace
 
 from sglang.srt.utils import get_cpu_ids_by_node, kill_process_tree
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.sgl_eval_utils import run_sgl_eval
+from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
     DEFAULT_MLA_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -16,10 +21,11 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cpu_ci(est_time=315, suite="stage-a-tp-test-cpu-intel")
+register_cpu_ci(est_time=10, suite="base-b-test-cpu")
 
 
 class TestCPUGraph(CustomTestCase):
+
     @intel_amx_benchmark(
         extra_args=[
             "--batch-size",
@@ -29,7 +35,7 @@ class TestCPUGraph(CustomTestCase):
             "--enable-torch-compile",
             "--torch-compile-max-bs",
             "2",
-            "--cuda-graph-bs-decode",
+            "--cuda-graph-bs",
             "2",
         ],
         min_throughput=7,
@@ -57,7 +63,7 @@ class TestCPUGraph(CustomTestCase):
                 "--trust-remote-code",
                 "--disable-overlap-schedule",
                 "--enable-torch-compile",
-                "--cuda-graph-bs-decode",
+                "--cuda-graph-bs",
                 "2",
                 "--tp",
                 f"{n_numa_node}",
@@ -74,7 +80,7 @@ class TestCPUGraph(CustomTestCase):
                 num_threads=32,
             )
 
-            metrics = run_sgl_eval(args)
+            metrics = run_eval(args)
             if is_in_ci():
                 self.assertGreater(metrics["score"], 0.45)
         finally:

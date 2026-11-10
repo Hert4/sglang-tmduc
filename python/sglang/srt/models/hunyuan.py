@@ -32,7 +32,6 @@ from sglang.srt.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
-    resolve_linear_parallel_group,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -75,6 +74,7 @@ def _get_cla_factor(config: PretrainedConfig) -> int:
 
 
 class HunYuanMLP(nn.Module):
+
     def __init__(
         self,
         hidden_size: int,
@@ -103,7 +103,8 @@ class HunYuanMLP(nn.Module):
         )
         if hidden_act != "silu":
             raise ValueError(
-                f"Unsupported activation: {hidden_act}. Only silu is supported for now."
+                f"Unsupported activation: {hidden_act}. "
+                "Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
 
@@ -115,6 +116,7 @@ class HunYuanMLP(nn.Module):
 
 
 class HunYuanSparseMoeBlock(nn.Module):
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -161,7 +163,6 @@ class HunYuanSparseMoeBlock(nn.Module):
             layer_id=layer_id,
             quant_config=quant_config,
         )
-        self.topk.bind_runner_backend(self.experts.runner_backend)
 
         self.gate = ReplicatedLinear(
             config.hidden_size, config.num_experts, bias=False, quant_config=None
@@ -243,6 +244,7 @@ def check_head_dim(config):
 
 
 class HunYuanAttention(nn.Module):
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -383,6 +385,7 @@ class HunYuanAttention(nn.Module):
 
 
 class HunYuanDecoderLayer(nn.Module):
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -480,6 +483,7 @@ class HunYuanDecoderLayer(nn.Module):
 
 
 class HunYuanModel(nn.Module):
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -575,7 +579,6 @@ class HunYuanMoEV1ForCausalLM(nn.Module):
         super().__init__()
 
         self.config = config
-        self._kv_cache_parallel_layout = resolve_linear_parallel_group("tp")
 
         self.model = HunYuanModel(config, quant_config, prefix="model")
         self.unpadded_vocab_size = config.vocab_size
@@ -772,7 +775,8 @@ class HunYuanMoEV1ForCausalLM(nn.Module):
     # factors (or else raise an exception). Thus, handled exceptions should
     # make sure to leave KV cache scale factors in a known good (dummy) state
     def load_kv_cache_scales(self, quantization_param_path: str) -> None:
-        tp_rank, tp_size = self._kv_cache_parallel_layout
+        tp_size = get_parallel().tp_size
+        tp_rank = get_parallel().tp_rank
         for layer_idx, scaling_factor in kv_cache_scales_loader(
             quantization_param_path,
             tp_rank,
@@ -793,7 +797,7 @@ class HunYuanMoEV1ForCausalLM(nn.Module):
                 layer_self_attn.attn._kv_scale = scaling_factor
             else:
                 raise RuntimeError(
-                    "Self attention has no KV cache scaling factor attribute!"
+                    "Self attention has no KV cache scaling " "factor attribute!"
                 )
 
 

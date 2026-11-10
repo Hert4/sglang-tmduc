@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -12,16 +11,11 @@ from typing import (
     Union,
 )
 
-import numpy as np
 import torch
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
-from sglang.srt.layers.logits_processor import (
-    LogitsProcessorOutput,
-    SamplingMaskStatus,
-)
-from sglang.srt.managers.auxiliary_output import CommittedTokens
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
     FINISH_MATCHED_TOKEN,
@@ -30,7 +24,7 @@ from sglang.srt.managers.schedule_batch import (
     mamba_lazy_spec_in_window,
 )
 from sglang.srt.mem_cache.common import (
-    checkpoint_kv_cache,
+    maybe_cache_unfinished_req,
     release_kv_cache,
 )
 from sglang.srt.model_executor.forward_batch_info import (
@@ -40,15 +34,13 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.runtime_context import (
     get_disagg,
-    get_exec,
     get_memory,
     get_observability,
+    mamba_extra_buffer_lazy_enabled,
     mamba_track_grid,
     max_speculative_num_draft_tokens,
 )
-from sglang.srt.sampling.sampling_params import (
-    get_request_reasoning_end_token_ids,
-)
+from sglang.srt.sampling.sampling_observer import CommittedTokens
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
@@ -59,7 +51,6 @@ if TYPE_CHECKING:
     from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
         DecodeKVCacheOffloadManager,
     )
-    from sglang.srt.managers.auxiliary_output import HostAuxiliaryOutput
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.scheduler_components.logprob_result_processor import (
         SchedulerLogprobResultProcessor,
@@ -79,18 +70,9 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+    from sglang.srt.sampling.sampling_observer import HostAuxiliaryOutput
 
 logger = logging.getLogger(__name__)
-
-
-def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
-    """Return the padded per-request width in flattened speculative output."""
-    stride = result.speculative_output_stride
-    if stride is None:
-        stride = result.speculative_num_draft_tokens
-    if stride is None or stride < 1:
-        raise RuntimeError("speculative result is missing a positive output row stride")
-    return stride
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -126,7 +108,7 @@ class SchedulerBatchResultProcessor:
                 req.time_stats.set_quick_finish_time()
                 if get_memory().enable_hisparse:
                     self.hisparse_coordinator.request_finished(req)
-                release_kv_cache(req, self.tree_cache, checkpoint=True)
+                release_kv_cache(req, self.tree_cache)
 
         # Note: Logprobs should be handled on the prefill engine.
         self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
@@ -292,7 +274,6 @@ class SchedulerBatchResultProcessor:
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
-            self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
             self._validate_pp_skip_output_comm(batch, result)
 
@@ -305,27 +286,6 @@ class SchedulerBatchResultProcessor:
             logprob_pt = 0
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
-                should_commit_output = (
-                    not req.finished()
-                    and not req.is_retracted
-                    and req.inflight_middle_chunks <= 0
-                )
-                # A reason here finishes the request without committing this
-                # forward's output: a failed KV load or an unusable sampling mask.
-                discard_finish_reason = (
-                    req.discard_output_reason if should_commit_output else None
-                )
-                if (
-                    should_commit_output
-                    and discard_finish_reason is None
-                    and req.return_sampling_mask
-                ):
-                    assert logits_output is not None
-                    statuses = logits_output.next_token_sampling_mask_status
-                    status = None if statuses is None else statuses[i]
-                    discard_finish_reason = self.get_sampling_mask_finish_reason(
-                        status=status
-                    )
                 if (
                     batch.return_hidden_states
                     and logits_output.hidden_states is not None
@@ -337,7 +297,11 @@ class SchedulerBatchResultProcessor:
                         hidden_state_offset=hidden_state_offset,
                         capture_hidden_mode=prefill_hidden_capture_mode,
                         extend_input_len=extend_input_len_per_req[i],
-                        store=(should_commit_output and discard_finish_reason is None),
+                        store=(
+                            not req.finished()
+                            and not req.is_retracted
+                            and req.inflight_middle_chunks <= 0
+                        ),
                     )
 
                 if (
@@ -351,10 +315,7 @@ class SchedulerBatchResultProcessor:
                 if req.inflight_middle_chunks <= 0:
                     req.time_stats.set_prefill_finished_time()
 
-                    if discard_finish_reason is not None:
-                        req.to_finish = discard_finish_reason
-                        req.update_finish_state(0)
-                    elif req.beam_group is not None:
+                    if req.beam_group is not None:
                         # The relay point already replaced the sampled-token
                         # append; the group owns all finish semantics.
                         self.beam_coordinator.commit_prefill(
@@ -377,26 +338,16 @@ class SchedulerBatchResultProcessor:
                     ):
                         req.kv.kv_committed_len += 1
                     if req.finished():
-                        if discard_finish_reason is None:
-                            self._maybe_collect_routed_experts(req)
-                            self._maybe_collect_indexer_topk(req)
-                        if get_memory().enable_hisparse:
-                            self.hisparse_coordinator.request_finished(req)
-                        if batch.decoding_reqs and req in batch.decoding_reqs:
-                            self._prepare_kv_cache_release(req)
-                        release_kv_cache(
-                            req,
-                            self.tree_cache,
-                            checkpoint=discard_finish_reason is None,
-                        )
+                        self._maybe_collect_routed_experts(req)
+                        self._maybe_collect_indexer_topk(req)
+                        release_kv_cache(req, self.tree_cache)
                         req.time_stats.set_completion_time()
                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:
-                        checkpoint_kv_cache(req, self.tree_cache)
+                        maybe_cache_unfinished_req(req, self.tree_cache)
                         if get_memory().enable_hisparse:
                             self.hisparse_coordinator.admit_request_into_staging(req)
 
-                    if discard_finish_reason is None:
-                        self._maybe_collect_customized_info(i, req, logits_output)
+                    self._maybe_collect_customized_info(i, req, logits_output)
 
                     if batch.return_logprob:
                         logprob_pt = self._apply_prefill_logprobs(
@@ -407,11 +358,7 @@ class SchedulerBatchResultProcessor:
                             extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
                             next_token_ids=next_token_ids,
                             logprob_pt=logprob_pt,
-                            store=discard_finish_reason is None,
                         )
-
-                    if discard_finish_reason is not None:
-                        continue
 
                     if req.return_sampling_mask:
                         self.add_sampling_mask_return_values(i, req, logits_output)
@@ -469,16 +416,6 @@ class SchedulerBatchResultProcessor:
                 if req.is_retracted:
                     continue
 
-                if (
-                    req.discard_output_reason is not None
-                    and req.inflight_middle_chunks <= 0
-                ):
-                    req.to_finish = req.discard_output_reason
-                    req.update_finish_state(0)
-                    release_kv_cache(req, self.tree_cache, checkpoint=False)
-                    req.time_stats.set_completion_time()
-                    continue
-
                 req.embedding = embeddings[i]
                 if req.return_pooled_hidden_states and phs is not None:
                     req.pooled_hidden_state = phs[i]
@@ -489,10 +426,10 @@ class SchedulerBatchResultProcessor:
                     req.update_finish_state()
 
                     if req.finished():
-                        release_kv_cache(req, self.tree_cache, checkpoint=True)
+                        release_kv_cache(req, self.tree_cache)
                         req.time_stats.set_completion_time()
                     else:
-                        checkpoint_kv_cache(req, self.tree_cache)
+                        maybe_cache_unfinished_req(req, self.tree_cache)
                 else:
                     # being chunked reqs' prefill is not finished
                     req.inflight_middle_chunks -= 1
@@ -540,7 +477,6 @@ class SchedulerBatchResultProcessor:
         logits_output: LogitsProcessorOutput,
     ) -> None:
         if batch.return_logprob:
-            logits_output.finalize_input_logprobs()
             if logits_output.next_token_logprobs is not None:
                 logits_output.next_token_logprobs = (
                     logits_output.next_token_logprobs.tolist()
@@ -571,9 +507,7 @@ class SchedulerBatchResultProcessor:
         extend_logprob_start_len_per_req: Optional[List[int]],
         next_token_ids: List[int],
         logprob_pt: int,
-        store: bool = True,
     ) -> int:
-        """Advance the logprob cursor, optionally storing this request's values."""
         assert extend_logprob_start_len_per_req is not None
         assert extend_input_len_per_req is not None
         extend_logprob_start_len = extend_logprob_start_len_per_req[i]
@@ -585,7 +519,7 @@ class SchedulerBatchResultProcessor:
             extend_logprob_start_len,
         )
 
-        if store and req.return_logprob:
+        if req.return_logprob:
             self.logprob_result_processor.add_logprob_return_values(
                 i,
                 req,
@@ -733,11 +667,7 @@ class SchedulerBatchResultProcessor:
                 logger.error(
                     f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
                 )
-                req.to_finish = FINISH_ABORT(
-                    f"Grammar accept_token failed: {e}",
-                    HTTPStatus.INTERNAL_SERVER_ERROR,
-                    "InternalServerError",
-                )
+                req.to_finish = FINISH_ABORT()
         req.grammar.finished = req.finished()
 
     def _apply_chunked_prefill_logprobs(
@@ -782,16 +712,10 @@ class SchedulerBatchResultProcessor:
         assert result.next_token_ids.is_cpu
         assert result.accept_lens.is_cpu
 
-        self.metrics_reporter.snapshot_spec_decode_metrics(batch, result)
-
         next_token_ids = result.next_token_ids.tolist()
         accept_lens = result.accept_lens.tolist()
-        stride = _get_speculative_output_stride(result)
-        num_non_draft = result.num_non_draft_tokens_per_req
-        result.num_correct_drafts_per_req_cpu = [
-            length - num_non_draft for length in accept_lens
-        ]
-        result.num_correct_drafts = sum(result.num_correct_drafts_per_req_cpu)
+        result.num_correct_drafts = sum(accept_lens) - len(batch.reqs)
+        result.num_correct_drafts_per_req_cpu = [x - 1 for x in accept_lens]
 
         block_accept_lens = (
             result.block_accept_lens.tolist()
@@ -819,6 +743,11 @@ class SchedulerBatchResultProcessor:
         self.advance_grammar_fsm(result, batch)
 
         predict_tokens = []
+        # In adaptive spec-v2, the worker state may already have switched when this
+        # delayed result is processed. Use the draft token count recorded on result.
+        stride = result.speculative_num_draft_tokens
+        assert stride is not None, "spec-v2 result missing speculative_num_draft_tokens"
+
         for i, req in enumerate(batch.reqs):
             accept_tokens = next_token_ids[i * stride : i * stride + accept_lens[i]]
 
@@ -879,11 +808,7 @@ class SchedulerBatchResultProcessor:
                 f"Grammar accept_token failed for req {req.rid} with token "
                 f"{tokens}: {e}"
             )
-            req.to_finish = FINISH_ABORT(
-                f"Grammar accept_token failed: {e}",
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-            )
+            req.to_finish = FINISH_ABORT()
         return retained
 
     def advance_grammar_fsm(
@@ -931,7 +856,8 @@ class SchedulerBatchResultProcessor:
         if result.accept_lens is None:
             return
         accept_lens = result.accept_lens.tolist()
-        stride = _get_speculative_output_stride(result)
+        stride = result.speculative_num_draft_tokens
+        assert stride is not None, "spec-v2 result missing speculative_num_draft_tokens"
         retained = [None] * len(batch.reqs)
         for i, req in enumerate(batch.reqs):
             if req.grammar is None or req.is_retracted or req.finished():
@@ -976,7 +902,6 @@ class SchedulerBatchResultProcessor:
             result.next_token_ids,
             result.can_run_cuda_graph,
         )
-        self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
         next_token_ids, next_token_logprobs = self._normalize_decode_outputs(
             batch=batch,
@@ -985,14 +910,11 @@ class SchedulerBatchResultProcessor:
             next_token_ids=next_token_ids,
         )
 
-        batch_size = batch.batch_size()
-        num_generated_tokens = result.get_num_generated_tokens(batch_size)
-        self.metrics_reporter.num_generated_tokens += num_generated_tokens
+        self.metrics_reporter.num_generated_tokens += len(batch.reqs)
         if not batch.spec_algorithm.is_none():
             self.metrics_reporter.update_spec_metrics(
-                batch_size,
+                batch.batch_size(),
                 result.num_correct_drafts,
-                num_accept_tokens=num_generated_tokens,
                 num_block_accept_tokens=result.num_block_accept_tokens,
                 num_cap_tokens=result.num_cap_tokens,
             )
@@ -1037,26 +959,12 @@ class SchedulerBatchResultProcessor:
             next_token_id = next_token_ids[i]
             is_spec = not batch.spec_algorithm.is_none()
 
-            req.time_stats.set_last_decode_finish_time()
-            sampling_mask_finish_reason = None
-            if req.return_sampling_mask:
-                statuses = logits_output.next_token_sampling_mask_status
-                status = None if statuses is None else statuses[i]
-                sampling_mask_finish_reason = self.get_sampling_mask_finish_reason(
-                    status=status
-                )
-            if sampling_mask_finish_reason is not None:
-                req.to_finish = sampling_mask_finish_reason
-                new_accept_len = 0
-            else:
-                req.output_ids.extend(next_token_id)
-                new_accept_len = len(next_token_id)
-                self._maybe_update_reasoning_tokens(req, next_token_id)
-            req.update_finish_state(new_accept_len)
+            req.output_ids.extend(next_token_id)
+            new_accept_len = len(next_token_id)
 
-            if sampling_mask_finish_reason is not None:
-                self._handle_sampling_mask_abort(req)
-                continue
+            self._maybe_update_reasoning_tokens(req, next_token_id)
+            req.time_stats.set_last_decode_finish_time()
+            req.update_finish_state(new_accept_len)
 
             self._handle_finish_state_updated_req(req, batch, result, i, logits_output)
 
@@ -1071,14 +979,14 @@ class SchedulerBatchResultProcessor:
                 )
 
             if req.return_sampling_mask:
-                self.add_sampling_mask_return_values(
-                    i, req, logits_output, accept_len=new_accept_len
-                )
+                # return_sampling_mask + speculative decoding is rejected at
+                # request entry, so this remains one support mask per token.
+                self.add_sampling_mask_return_values(i, req, logits_output)
 
             if req.return_hidden_states and logits_output.hidden_states is not None:
                 # hidden_states is [bs * stride, hidden_dim], one row per emitted
-                # token; speculative workers record their padded row width.
-                stride = _get_speculative_output_stride(result) if is_spec else 1
+                # token; stride = speculative_num_draft_tokens for spec, 1 for non-spec.
+                stride = result.speculative_num_draft_tokens or 1
                 accept_len = len(next_token_id)
                 start = i * stride
                 self._append_decode_hidden_states(
@@ -1111,7 +1019,7 @@ class SchedulerBatchResultProcessor:
         self.metrics_reporter.report_decode_stats(
             can_run_cuda_graph,
             running_batch=batch,
-            num_generated_tokens=num_generated_tokens,
+            num_correct_drafts=result.num_correct_drafts,
         )
 
     def _normalize_decode_outputs(
@@ -1198,187 +1106,14 @@ class SchedulerBatchResultProcessor:
         i: int,
         req: Req,
         output: LogitsProcessorOutput,
-        *,
-        accept_len: int = 1,
     ) -> None:
         """Attach sparse sampling support metadata to the return values."""
-        masks = output.next_token_sampling_mask_idx[i]
-        logprobs = output.next_token_sampling_logprobs[i]
-        if not isinstance(masks, list):
-            req.sampling_mask_rows.append(masks, logprobs)
-            return
-        # Speculative rows carry one support per accepted token; drop the ones
-        # past finished_len, as output_ids is trimmed there.
-        step_start = len(req.output_ids) - accept_len
-        num_visible = max(
-            0, min(accept_len, self._visible_output_len(req) - step_start)
+        mask = output.next_token_sampling_mask_idx
+        logprobs = output.next_token_sampling_logprobs
+        req.output_token_sampling_mask.append(None if mask is None else mask[i])
+        req.output_token_sampling_logprobs.append(
+            None if logprobs is None else logprobs[i]
         )
-        for token in range(num_visible):
-            req.sampling_mask_rows.append(masks[token], logprobs[token])
-
-    @staticmethod
-    def _fill_speculative_sampling_mask_rows(
-        *,
-        reqs: List[Req],
-        batch_indices: List[int],
-        num_accept_tokens: List[int],
-        lengths: List[List[int]],
-        statuses: List[List[int]],
-        token_ids: np.ndarray,
-        selected_logprobs: np.ndarray,
-        support_logprobs: Optional[np.ndarray],
-        masks: list,
-        logprobs: list,
-        status_by_batch: list,
-    ) -> None:
-        """Speculative rows carry one support per draft position; keep the
-        accepted prefix, as a list with one entry per accepted token."""
-        assert len(batch_indices) == len(num_accept_tokens)
-        support_row = 0
-        for row, batch_index in enumerate(batch_indices):
-            returns_support_logprobs = (
-                reqs[batch_index].sampling_logprobs_mode == "support"
-            )
-            num_tokens = num_accept_tokens[row]
-            status = max(statuses[row][:num_tokens])
-            status_by_batch[batch_index] = status
-            if status == SamplingMaskStatus.OK:
-                row_lengths = lengths[row][:num_tokens]
-                masks[batch_index] = [
-                    token_ids[row, token, :length]
-                    for token, length in enumerate(row_lengths)
-                ]
-                if returns_support_logprobs:
-                    logprobs[batch_index] = [
-                        support_logprobs[support_row, token, :length]
-                        for token, length in enumerate(row_lengths)
-                    ]
-                else:
-                    logprobs[batch_index] = [
-                        selected_logprobs[row, token : token + 1]
-                        for token in range(num_tokens)
-                    ]
-            if returns_support_logprobs:
-                support_row += 1
-
-    @staticmethod
-    def materialize_sampling_mask_output(
-        reqs: List[Req],
-        output: Optional[LogitsProcessorOutput],
-    ) -> None:
-        """Convert opted-in tensor rows to batch-aligned host rows."""
-        if output is None or output.sampling_mask_output is None:
-            return
-
-        sampling_output = output.sampling_mask_output
-        batch_indices = [i for i, req in enumerate(reqs) if req.return_sampling_mask]
-        lengths = sampling_output.lengths.tolist()
-        statuses = sampling_output.statuses.tolist()
-        assert len(batch_indices) == len(lengths)
-
-        batch_size = len(reqs)
-        masks = [None] * batch_size
-        logprobs = [None] * batch_size
-        status_by_batch = [None] * batch_size
-        token_ids = sampling_output.token_ids.cpu().numpy()
-        selected_logprobs = sampling_output.selected_logprobs.cpu().numpy()
-        support_logprobs = (
-            None
-            if sampling_output.support_logprobs is None
-            else sampling_output.support_logprobs.cpu().numpy()
-        )
-        if sampling_output.num_accept_tokens is not None:
-            SchedulerBatchResultProcessor._fill_speculative_sampling_mask_rows(
-                reqs=reqs,
-                batch_indices=batch_indices,
-                num_accept_tokens=sampling_output.num_accept_tokens.tolist(),
-                lengths=lengths,
-                statuses=statuses,
-                token_ids=token_ids,
-                selected_logprobs=selected_logprobs,
-                support_logprobs=support_logprobs,
-                masks=masks,
-                logprobs=logprobs,
-                status_by_batch=status_by_batch,
-            )
-            output.next_token_sampling_mask_idx = masks
-            output.next_token_sampling_logprobs = logprobs
-            output.next_token_sampling_mask_status = status_by_batch
-            output.sampling_mask_output = None
-            return
-
-        support_row = 0
-        for row, batch_index in enumerate(batch_indices):
-            returns_support_logprobs = (
-                reqs[batch_index].sampling_logprobs_mode == "support"
-            )
-            status = int(statuses[row])
-            length = int(lengths[row])
-            status_by_batch[batch_index] = status
-            if status == SamplingMaskStatus.OK:
-                masks[batch_index] = token_ids[row, :length]
-                if returns_support_logprobs:
-                    logprobs[batch_index] = support_logprobs[support_row, :length]
-                else:
-                    logprobs[batch_index] = selected_logprobs[row : row + 1]
-            if returns_support_logprobs:
-                support_row += 1
-
-        output.next_token_sampling_mask_idx = masks
-        output.next_token_sampling_logprobs = logprobs
-        output.next_token_sampling_mask_status = status_by_batch
-        output.sampling_mask_output = None
-
-    def get_sampling_mask_finish_reason(
-        self,
-        *,
-        status: Optional[int],
-    ) -> Optional[FINISH_ABORT]:
-        if status == SamplingMaskStatus.OK:
-            return None
-        if status == SamplingMaskStatus.OVERFLOW:
-            return FINISH_ABORT(
-                "Sampling support exceeds --sampling-mask-max-tokens="
-                f"{get_exec().features.sampling_mask_max_tokens}, commonly because "
-                "of cutoff ties. Lower top_k to leave more headroom or increase "
-                "the server limit.",
-                HTTPStatus.BAD_REQUEST,
-                "BadRequestError",
-            )
-        if status is None:
-            return FINISH_ABORT(
-                "The sampling backend did not return captured sampling support.",
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-            )
-        assert status == SamplingMaskStatus.INVALID
-        return FINISH_ABORT(
-            "The sampling backend selected a token outside its captured sampling "
-            "support.",
-            HTTPStatus.INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-        )
-
-    def _prepare_kv_cache_release(self, req: Req) -> None:
-        # Only workers that keep KV outside the pool (MLX) define the hook.
-        prepare_release = getattr(
-            self.model_worker, "prepare_for_kv_cache_release", None
-        )
-        if callable(prepare_release):
-            prepare_release(req)
-
-    def _handle_sampling_mask_abort(self, req: Req) -> None:
-        """Release a request whose sampled token must not be committed."""
-        if req.multimodal_inputs is not None and req.session is None:
-            req.multimodal_inputs.release_features()
-        if get_disagg().disaggregation_decode_enable_offload_kvcache:
-            self.decode_offload_manager.finalize_release_on_finish(req)
-        else:
-            if get_memory().enable_hisparse:
-                self.hisparse_coordinator.request_finished(req)
-            self._prepare_kv_cache_release(req)
-            release_kv_cache(req, self.tree_cache, checkpoint=False)
-        req.time_stats.set_completion_time()
 
     def _handle_finish_state_updated_req(
         self,
@@ -1388,7 +1123,7 @@ class SchedulerBatchResultProcessor:
         i: int,
         logits_output: LogitsProcessorOutput,
     ):
-        lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
+        lazy = mamba_extra_buffer_lazy_enabled()
         known_mamba_boundary = None
         completed_mamba_boundary = None
         lookahead = 0
@@ -1406,9 +1141,6 @@ class SchedulerBatchResultProcessor:
 
             if completed_mamba_boundary and not lazy:
                 req.kv.mamba_last_track_idx = batch.mamba_track_buffer_indices[i]
-                # The slot that stops being the latest still holds its
-                # checkpoint; name it so a short key can fall back to it.
-                req.kv.mamba_prev_track_seqlen = req.kv.mamba_last_track_seqlen
                 req.kv.mamba_last_track_seqlen = req.kv.kv_committed_len - lookahead
             elif (
                 req.finished()
@@ -1416,9 +1148,8 @@ class SchedulerBatchResultProcessor:
                 and lookahead == 1
                 and known_mamba_boundary
                 and req.kv.mamba_next_track_idx == req.kv.mamba_last_track_idx
-                and req.kv.mamba_untracked_decode_batch_idx != req.decode_batch_idx
             ):
-                req.mamba_lazy_checkpoint = False
+                req.mamba_lazy_is_insert = False
 
         # Called here (after update_finish_state) so req.finished() is valid
         # for mamba_lazy_post_decode_at_boundary inside.
@@ -1439,9 +1170,6 @@ class SchedulerBatchResultProcessor:
             self.decode_offload_manager.offload_kv_cache(req)
 
         if req.finished():
-            if not self._mamba_can_cache_finished_req(req, result, i):
-                req.skip_radix_cache_insert = True
-
             # isinstance narrowing: create_worker may also return plain
             # TpModelWorker-based drafts, which carry no spec-worker hooks.
             if isinstance(self.draft_worker, BaseSpecWorker):
@@ -1463,69 +1191,30 @@ class SchedulerBatchResultProcessor:
             else:
                 if get_memory().enable_hisparse:
                     self.hisparse_coordinator.request_finished(req)
-                self._prepare_kv_cache_release(req)
-                checkpoint = (
-                    req.mamba_lazy_checkpoint
-                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
+                prepare_release = getattr(
+                    self.model_worker, "prepare_for_kv_cache_release", None
+                )
+                if callable(prepare_release):
+                    prepare_release(req)
+                is_insert = (
+                    req.mamba_lazy_is_insert
+                    if mamba_extra_buffer_lazy_enabled()
                     else True
                 )
-                release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+                release_kv_cache(req, self.tree_cache, is_insert=is_insert)
 
             req.time_stats.set_completion_time()
 
         self._maybe_collect_customized_info(i, req, logits_output)
-
-    def _mamba_can_cache_finished_req(
-        self, req: Req, result: GenerationBatchResult, i: int
-    ) -> bool:
-        if (
-            result.num_correct_drafts_per_req_cpu is None
-            or req.kv.mamba_ping_pong_track_buffer is not None
-            or not self.tree_cache.supports_mamba()
-        ):
-            return True
-
-        # no_buffer donates the live state, which cannot be shortened with the key.
-        if req.owned_kv_len() != req.kv.kv_committed_len:
-            return False
-
-        retained = result.grammar_retained_tokens
-        if retained is None or retained[i] is None:
-            return True
-
-        num_verified = (
-            result.num_correct_drafts_per_req_cpu[i]
-            + result.num_non_draft_tokens_per_req
-        )
-        return len(retained[i]) == num_verified
 
     def _maybe_update_reasoning_tokens(
         self,
         req: Req,
         next_token_id: Union[int, List[int]],
     ):
-        if not req.require_reasoning:
-            think_start_ids = self.model_config.self_opened_think_start_ids
-            if think_start_ids:
-                req.update_self_opened_reasoning_tokens(
-                    next_token_id, think_start_ids, self.model_config.think_end_ids
-                )
-            return
         think_end_ids = self.model_config.think_end_ids
-        if req._think_end_matcher is None:
-            request_think_end_ids = get_request_reasoning_end_token_ids(
-                req.sampling_params.custom_params,
-                allowed_sequences=getattr(
-                    self.model_config,
-                    "request_selectable_think_end_id_sequences",
-                    None,
-                ),
-            )
-            if request_think_end_ids is not None:
-                think_end_ids = request_think_end_ids
-            if not think_end_ids:
-                return
-        req.update_reasoning_tokens(next_token_id, think_end_ids)
+        if req.require_reasoning and think_end_ids:
+            req.update_reasoning_tokens(next_token_id, think_end_ids)
 
     def _mamba_prefix_cache_update(
         self,
@@ -1545,7 +1234,7 @@ class SchedulerBatchResultProcessor:
         if req.kv.mamba_ping_pong_track_buffer is None:
             return
 
-        lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
+        lazy = mamba_extra_buffer_lazy_enabled()
         if known_boundary:
             self._mamba_assert_committed_len_lookahead(req)
             track_seqlen = req.kv.kv_committed_len
@@ -1567,17 +1256,13 @@ class SchedulerBatchResultProcessor:
         track_idx = req.kv.mamba_next_track_idx
         if not known_boundary and batch.mamba_track_buffer_indices is not None:
             track_idx = batch.mamba_track_buffer_indices[i]
-        previous_track_seqlen = req.kv.mamba_last_track_seqlen
         if not known_boundary:
             req.kv.mamba_last_track_seqlen = track_seqlen
         if lazy:
-            # Lazy frees the slot it stops tracking, so nothing names the
-            # previous checkpoint there; mamba_prev_track_seqlen stays None.
             self.mamba_lazy_post_decode_at_boundary(req, batch, track_idx)
         else:
             if not known_boundary:
                 req.kv.mamba_last_track_idx = track_idx
-                req.kv.mamba_prev_track_seqlen = previous_track_seqlen
             req.kv.mamba_next_track_idx = (
                 batch.req_to_token_pool.get_mamba_ping_pong_other_idx(track_idx)
             )
@@ -1609,9 +1294,9 @@ class SchedulerBatchResultProcessor:
             other_idx = 1 - req.kv.mamba_next_track_idx
             # Recompute the in-flight verify's plan (kv_committed_len is
             # frozen since its prepare, so the recompute is exact).
-            keep_may_be_written_in_flight = req.kv.mamba_ping_pong_empty[
+            keep_may_be_written_in_flight = req.kv.mamba_ping_pong_track_buffer[
                 other_idx
-            ] and mamba_lazy_spec_in_window(
+            ].item() == -1 and mamba_lazy_spec_in_window(
                 req,
                 mamba_track_grid(self.tree_cache.page_size),
                 max_speculative_num_draft_tokens(),
@@ -1621,7 +1306,7 @@ class SchedulerBatchResultProcessor:
                 or keep_written_by_this_step
                 or keep_may_be_written_in_flight
             ):
-                req.mamba_lazy_checkpoint = False
+                req.mamba_lazy_is_insert = False
             return
 
         if not crossed or planned_pos is None:
@@ -1675,15 +1360,7 @@ class SchedulerBatchResultProcessor:
                 return True, committed_len
         elif result.num_correct_drafts_per_req_cpu is not None:
             cur = req.seqlen - 1
-            num_non_draft = result.num_non_draft_tokens_per_req
-            retained = result.grammar_retained_tokens
-            if retained is not None and retained[i] is not None:
-                # NOTE(kpham-sgl): grammar-truncated run, minus non-draft
-                # tokens ahead of the tracked verify window (UNO's root).
-                num_committed = max(len(retained[i]) - (num_non_draft - 1), 0)
-            else:
-                num_committed = result.num_correct_drafts_per_req_cpu[i] + 1
-            prev = cur - num_committed
+            prev = cur - result.num_correct_drafts_per_req_cpu[i] - 1
             if cur // interval != prev // interval:
                 return True, cur // interval * interval
 
@@ -1696,8 +1373,9 @@ class SchedulerBatchResultProcessor:
         req.kv.mamba_last_track_idx = track_idx
         req.kv.mamba_next_track_idx = track_idx
         other_idx = 1 - track_idx
-        pool = batch.req_to_token_pool
-        if not req.kv.mamba_ping_pong_empty[other_idx]:
+        other_val = req.kv.mamba_ping_pong_track_buffer[other_idx].item()
+        if other_val != -1:
+            pool = batch.req_to_token_pool
             pool.mamba_allocator.free(
                 req.kv.mamba_ping_pong_track_buffer[other_idx].unsqueeze(0)
             )

@@ -1,0 +1,10 @@
+# cu129-20261023 + jev_engine r26: no branching on hybrid mamba models (Qwen3.5). Build where 172.16.181.70 is reachable:
+#   docker build -f docker/Dockerfile.cu129-jevfix -t 172.16.181.70/library-runai/sglang-tmduc:cu129-20261110 .
+ARG BASE=172.16.181.70/library-runai/sglang-tmduc:cu129-20261023
+FROM ${BASE}
+ARG D=/sgl-workspace/sglang/python/sglang/srt/managers
+# The deployed image ships jev_engine as plain .py; refuse to build if that changed (a .so would shadow the fix).
+RUN test -f $D/jev_engine.py && ! ls $D/jev_engine*.so >/dev/null 2>&1
+COPY python/sglang/srt/managers/jev_engine.py $D/jev_engine.py
+RUN rm -f $D/__pycache__/jev_engine*.pyc && grep -q "r26 (10/11)" $D/jev_engine.py \
+ && python3 -c "import ast,sys; ast.parse(open('$D/jev_engine.py').read())"
