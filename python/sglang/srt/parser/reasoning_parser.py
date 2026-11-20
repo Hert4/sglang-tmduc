@@ -1252,6 +1252,39 @@ class Glm45Detector(BaseReasoningFormatDetector):
             previous_content=previous_content,
         )
 
+    # tmduc: with thinking off the prompt already holds "<think></think>", yet GLM-5.x
+    # sometimes thinks anyway and closes with a bare "</think>". Unforced, the base
+    # parser returns that whole block as content; treat the text before a stray end
+    # token (ahead of any tool call) as reasoning instead.
+    def _stray_end(self, text: str) -> int:
+        if self._in_reasoning or self.think_start_token in text:
+            return -1
+        end = text.find(self.think_end_token)
+        tool = text.find(self.tool_start_token)
+        return end if end != -1 and (tool == -1 or end < tool) else -1
+
+    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        end = self._stray_end(text)
+        if end == -1:
+            return super()._detect_and_parse_impl(text)
+        return StreamingParseResult(
+            reasoning_text=text[:end],
+            normal_text=text[end + len(self.think_end_token) :],
+        )
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        # ponytail: text streamed before the stray "</think>" already reached the
+        # client as content; only the current chunk is re-routed and the token dropped.
+        end = self._stray_end(self._buffer + new_text)
+        if end == -1:
+            return super()._parse_streaming_increment_impl(new_text)
+        text = self._buffer + new_text
+        self._buffer = ""
+        return StreamingParseResult(
+            reasoning_text=text[:end],
+            normal_text=text[end + len(self.think_end_token) :],
+        )
+
 
 class Ling3Detector(Glm45Detector):
     """
