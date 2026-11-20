@@ -769,9 +769,6 @@ class Envs:
     # Compact extend-attention scheduler tile-budget admission (AMD/HIP-only).
     # Budget <= 0 disables; >0 sets the max prefix-extend tiles per batch.
     SGLANG_PREFILL_TILE_BUDGET = EnvInt(0)
-    # tmduc: split-KV target-verify on any GPU (upstream #48399 made it gfx95-only
-    # and dropped this env); prod Gemma4-31B NEXTN relies on it on NVIDIA.
-    SGLANG_ENABLE_SPLITKV_VERIFY = EnvBool(True)
     # Tile-budget mode: "compact" (default, counts actual per-request tiles) or
     # "legacy" (rectangular grid, max_extend_len-shaped).
     # Internal/testing only - users should not need to change this.
@@ -1675,6 +1672,9 @@ class Envs:
     # ===================================================================
     # Triton and Torch compilation
     # ===================================================================
+    # tmduc: Triton split-KV target-verify on any GPU, not just gfx95 (upstream
+    # #48399 removed this env); prod Gemma4-31B NEXTN relies on it on NVIDIA.
+    SGLANG_ENABLE_SPLITKV_VERIFY = EnvBool(True)
     SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS = EnvBool(False)
     SGLANG_USE_CUSTOM_TRITON_KERNEL_CACHE = EnvBool(False)
     # Persistent-grid size multiplier for the Lean decode kernel:

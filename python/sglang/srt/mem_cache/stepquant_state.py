@@ -213,15 +213,26 @@ hotcold = _hotcold  # public name for StateStorage (sglang >= 2026-11 slot stora
 
 
 def alloc_active_batch(al, count, need_total):
-    """count new requests' own slots, each picked like alloc_active; None (nothing kept) if any fails."""
-    got = []
+    """count new requests' own slots, each picked like alloc_active; None (nothing kept) if any fails.
+    Upstream now takes every own slot of a batch before any tracking slot, so each pick reserves the
+    need_total - 1 tracking slots of its kind for later; the old per-request order did that implicitly."""
+    if not _hotcold(al):
+        return al.alloc(count)
+    got, res_hot, res_cold = [], 0, 0
     for _ in range(count):
-        mid = alloc_active(al, need_total)
+        al._drain()
+        hot_left, cold_left = al.free_hot - res_hot, al.free_cold - res_cold
+        kind = "hot" if hot_left >= need_total else "cold" if cold_left >= need_total else None
+        mid = al.alloc(1, kind=kind)
         if mid is None:
             if got:
                 al.free(torch.cat(got))
             return None
         got.append(mid)
+        if kind == "hot":
+            res_hot += need_total - 1
+        elif kind == "cold":
+            res_cold += need_total - 1
     return torch.cat(got)
 
 
