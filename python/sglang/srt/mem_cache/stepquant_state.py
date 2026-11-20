@@ -240,13 +240,14 @@ def alloc_acquire(al, needing, untracked, per_request, need_total):
     """StateStorage.acquire's single allocation under hot/cold: [own slots of `needing`...,
     per_request tracking slots for each of `untracked`...], each tracking group of the kind of
     its request's own slot. None (nothing kept) if any part fails."""
-    got, own = [], {}
-    for req in needing:
-        mid = alloc_active(al, need_total)
-        if mid is None:
-            return _free_all(al, got)
-        got.append(mid)
-        own[id(req)] = mid
+    got = []
+    own = {}
+    if needing:
+        mids = alloc_active_batch(al, len(needing), need_total)
+        if mids is None:
+            return None
+        got.append(mids)
+        own = {id(req): mid for req, mid in zip(needing, mids)}
     for req in untracked:
         mid = own.get(id(req), req.kv.mamba_pool_idx)
         kind = "hot" if int(mid) <= al.n_hot else "cold"
@@ -254,17 +255,13 @@ def alloc_acquire(al, needing, untracked, per_request, need_total):
         if slots is None:
             slots = al._do_alloc(per_request)
             if slots is None:
-                return _free_all(al, got)
+                if got:
+                    al.free(torch.cat(got))
+                return None
             if al.last_kind != kind:
                 req._sq_mixed = True
         got.append(slots)
     return torch.cat(got) if got else None
-
-
-def _free_all(al, got):
-    if got:
-        al.free(torch.cat(got))
-    return None
 
 
 def take_state_slot_like(storage, sub_pool, req=None):
