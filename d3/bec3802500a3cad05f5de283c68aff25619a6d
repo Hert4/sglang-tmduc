@@ -1,0 +1,21 @@
+python/sglang/srt/environ.py
+  s_7a1359dd27d626::t_6284758d066c43 1416-1418
+python/sglang/srt/mem_cache/stepquant_state.py
+  s_7a1359dd27d626::t_a838c8695b0069 216-221,223-226,232-235
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "d3bec3802500a3cad05f5de283c68aff25619a6d",
+  "prompts": {},
+  "sessions": {
+    "s_7a1359dd27d626": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80999fb1-fc8d-494f-b4e6-013a06e2de8c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
