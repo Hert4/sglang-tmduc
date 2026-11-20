@@ -15,6 +15,7 @@
 
 import copy
 import logging
+import os
 import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
@@ -356,6 +357,8 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
 
     def verify(self, vocab_size):
         validate_n(self.n)
+        if os.environ.get("SGL_NONCAUSAL") == "1" and (self.max_new_tokens is None or self.max_new_tokens > 1):
+            self.max_new_tokens, self.min_new_tokens = 1, min(self.min_new_tokens or 0, 1)
         if self.beam_width is not None and self.beam_width < 1:
             raise ValueError(f"beam_width must be at least 1, got {self.beam_width}.")
         if not math.isfinite(self.temperature) or self.temperature < 0.0:

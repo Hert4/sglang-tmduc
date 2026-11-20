@@ -167,6 +167,7 @@ from sglang.srt.managers.load_snapshot import (
     pushed_counts_path,
     unsent_counts_path,
 )
+from sglang.srt.entrypoints.openai import admission as _admission
 from sglang.srt.managers.mm_utils import wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
@@ -1862,6 +1863,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     obj.video_data = [obj.video_data]
                 if obj.audio_data is not None and not isinstance(obj.audio_data, list):
                     obj.audio_data = [obj.audio_data]
+                if obj.audio_data and not self.model_config.is_audio_understandable_model:
+                    raise ValueError("This model does not support audio input.")
                 with media_budget():
                     if contains_mm_input:
                         self._validate_mm_limits(obj)
@@ -4983,6 +4986,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     or first_output_time
                 )
                 state.time_stats.set_last_time(ts=first_output_time)
+                if _admission.MODE != "off":
+                    _admission.observe(state, meta_info)
 
             if state.finished:
                 span_attrs = (

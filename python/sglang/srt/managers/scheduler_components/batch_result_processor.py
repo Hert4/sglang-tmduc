@@ -816,7 +816,10 @@ class SchedulerBatchResultProcessor:
                 auxiliary_output.consume(batch, commits)
             self._flush_prefill(
                 batch,
-                self._reqs_still_in_batch(batch, still_in_batch_rows),
+                # jev r10: fold finished branch reqs into their root before streaming
+                __import__("sglang.srt.managers.jev_engine", fromlist=["loc"]).loc(
+                    self._reqs_still_in_batch(batch, still_in_batch_rows)
+                ),
                 kv_ops,
                 skip_stream_req,
             )
@@ -1011,7 +1014,13 @@ class SchedulerBatchResultProcessor:
 
             req_hidden_states = logits_output.hidden_states[start:hidden_state_offset]
             if req.return_hidden_states is True:
-                req.hidden_states.append(req_hidden_states.cpu().clone().tolist())
+                from sglang.srt.layers import probe_scorer
+
+                if probe_scorer.BUF is not None:
+                    # probe guard: chi dong cuoi cua prompt (guard chi dung dong do), khoi gui lai ca prompt moi chunk stream
+                    req.hidden_states.append(req_hidden_states[-1:].cpu().tolist())
+                else:
+                    req.hidden_states.append(req_hidden_states.cpu().clone().tolist())
             elif req.return_hidden_states == "last":
                 req.hidden_states.append(req_hidden_states[-1].cpu().tolist())
         elif capture_hidden_mode.is_last():

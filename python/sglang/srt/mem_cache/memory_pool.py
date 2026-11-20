@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Un
 import msgspec
 import numpy as np
 import torch
+from sglang.srt.mem_cache import stepquant_state as _stepquant
 import triton
 import triton.language as tl
 
@@ -979,9 +980,15 @@ class MambaPool:
                     # CPU uses a different layout of conv_state for kernel optimization
                     conv_state = _init_amx_conv_state(conv_state)
 
-                temporal_state = slot_zeros(
-                    (num_mamba_layers, size + 1) + temporal_state_shape, ssm_dtype
-                )
+                if _stepquant.enabled():
+                    # Packed STEPQuant state, sized before capture (never VMM-backed).
+                    temporal_state = _stepquant.build_temporal(
+                        size, mamba_layer_ids, temporal_state_shape, device
+                    )
+                else:
+                    temporal_state = slot_zeros(
+                        (num_mamba_layers, size + 1) + temporal_state_shape, ssm_dtype
+                    )
 
             # GDN ReplaySSM ring buffers (slice 1a). Allocated only when the
             # flag is on; otherwise left as None so the legacy State is
@@ -1856,6 +1863,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             size=mamba_size,
             device=device,
         )
+        self.mamba_allocator = _stepquant.wrap_allocator(self.mamba_allocator)
         self.mamba_map = {layer_id: i for i, layer_id in enumerate(mamba_layer_ids)}
 
         # Qwen4-Exp PLE side states; built disabled rather than None without a config,

@@ -68,18 +68,21 @@ def _empty(shape, dtype, device):
 class Int8CheckpointStore:
     """int8 store for cached multi-layer linear-attn states.
 
-    Tensors (slot index handed out by the caller's allocator):
+    Dense layout (keep=None):
         qdata : [L, num_slots, H, d_v, d_k]  int8        (the quantized state)
-        scale : [L, num_slots, H, 1,   d_k]  scale_dtype  (per layer,slot,head,k-chan)
+        scale : [L, num_slots, H, 1,   d_k]  scale_dtype  (per-(head,k) symmetric)
 
-    A "state" spans all L mamba layers for one cached point (matching how the
-    radix caches one full state per node). The reduction axis for the scale is
-    d_v (dim=-2), so each (head, k-channel) gets its own scale — aligned with the
-    per-k-channel decay diag(alpha).
+    DASC ragged layout (keep = per-layer LongTensor of retained LOCAL head ids,
+    arXiv 2608.30386, dasc-nr): only retained heads are stored, flat-packed
+    across layers with offsets; omitted heads reload as ZERO.
+        qdata : [num_slots, R, d_v, d_k]      R = sum_l len(keep[l])
+        scale : [num_slots, R, 1,   d_k]
+    Retained heads round-trip bit-identically to the dense store (same
+    quantizer, same per-(head,k) scale), so quality differences come only
+    from the omitted heads, never from the layout.
 
     ``scale_dtype`` should match the source state's dtype (bf16 / fp16 / fp32) so
-    that quantize and dequantize use the identical scale — it is NOT required to
-    be bf16.
+    quantize and dequantize use the identical scale.
     """
 
     QMAX = 127
@@ -95,21 +98,43 @@ class Int8CheckpointStore:
         device: str,
         scale_dtype: torch.dtype = torch.bfloat16,
         alloc: Callable[..., torch.Tensor] = _empty,
+        keep: Optional[List[torch.Tensor]] = None,
     ):
         self.num_layers = num_layers
         self.num_slots = num_slots
-        self.H = num_heads
-        self.d_v = head_v_dim
-        self.d_k = head_k_dim
+        self.num_heads = num_heads
+        self.head_v_dim = head_v_dim
+        self.head_k_dim = head_k_dim
         self.device = device
-        self.qdata = alloc(
-            (num_layers, num_slots, num_heads, head_v_dim, head_k_dim),
-            torch.int8,
-            device,
-        )
-        self.scale = alloc(
-            (num_layers, num_slots, num_heads, 1, head_k_dim), scale_dtype, device
-        )
+        self.keep = None
+        if keep is not None:
+            assert len(keep) == num_layers, (len(keep), num_layers)
+            self.keep = [k.to(device=device, dtype=torch.long).flatten() for k in keep]
+            for l, k in enumerate(self.keep):
+                assert k.numel() == 0 or int(k.max()) < num_heads, (
+                    "DASC keep[%d] co head id %d >= H=%d" % (l, int(k.max()), num_heads))
+            self.offsets = [0]
+            for k in self.keep:
+                self.offsets.append(self.offsets[-1] + k.numel())
+            self.num_units = self.offsets[-1]
+            # Slot axis is dim 0 here, so the ragged store is never VMM-backed
+            # (maybe_init_int8_mamba_checkpoint_pool drops slot_backing with DASC).
+            self.qdata = _empty(
+                (num_slots, self.num_units, head_v_dim, head_k_dim), torch.int8, device
+            )
+            self.scale = _empty(
+                (num_slots, self.num_units, 1, head_k_dim), scale_dtype, device
+            )
+        else:
+            self.num_units = num_layers * num_heads
+            self.qdata = alloc(
+                (num_layers, num_slots, num_heads, head_v_dim, head_k_dim),
+                torch.int8,
+                device,
+            )
+            self.scale = alloc(
+                (num_layers, num_slots, num_heads, 1, head_k_dim), scale_dtype, device
+            )
 
     # ---- (de)quant math (also usable standalone for probes/tests) ----
 
@@ -143,13 +168,38 @@ class Int8CheckpointStore:
         (or [L, H, d_v, d_k] when slots is a scalar/len-1)."""
         if state.dim() == 4:
             state = state.unsqueeze(1)
-        q, scale = self.quantize(state)
-        self.qdata[:, slots] = q
-        self.scale[:, slots] = scale.to(self.scale.dtype)
+        if self.keep is None:
+            q, scale = self.quantize(state)
+            self.qdata[:, slots] = q
+            self.scale[:, slots] = scale.to(self.scale.dtype)
+            return
+        # ragged: gather retained heads of every layer, pack along the unit axis,
+        # quantize ONCE (per-(unit,k) scale == per-(head,k) of the dense store)
+        parts = [state[l][:, self.keep[l]] for l in range(self.num_layers) if self.keep[l].numel()]
+        if not parts:
+            return
+        packed = torch.cat(parts, dim=1)                       # [N, R, d_v, d_k]
+        q, scale = self.quantize(packed)
+        self.qdata[slots] = q
+        self.scale[slots] = scale.to(self.scale.dtype)
 
     def load(self, slots: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
-        """Dequantize states at slots -> [L, N, H, d_v, d_k] in out_dtype."""
-        return self.dequantize(self.qdata[:, slots], self.scale[:, slots], out_dtype)
+        """Dequantize states at slots -> [L, N, H, d_v, d_k] in out_dtype.
+        Ragged (DASC-nr): omitted heads come back as zero."""
+        if self.keep is None:
+            return self.dequantize(self.qdata[:, slots], self.scale[:, slots], out_dtype)
+        n = slots.numel() if torch.is_tensor(slots) else 1
+        out = torch.zeros(
+            (self.num_layers, n, self.num_heads, self.head_v_dim, self.head_k_dim),
+            dtype=out_dtype, device=self.qdata.device)
+        if self.num_units == 0:
+            return out
+        deq = self.dequantize(self.qdata[slots], self.scale[slots], out_dtype)  # [N, R, dv, dk]
+        for l in range(self.num_layers):
+            a_, b_ = self.offsets[l], self.offsets[l + 1]
+            if b_ > a_:
+                out[l][:, self.keep[l]] = deq[:, a_:b_]
+        return out
 
     def copy_to_pool(
         self,
@@ -160,6 +210,12 @@ class Int8CheckpointStore:
         """Dequantize checkpoints at ``src_slots`` directly into the active pool
         tensor ``dst_temporal`` [L, pool_slots, H, d_v, d_k] at ``dst_slots`` (the
         copy-on-write on a cache hit). Output dtype follows ``dst_temporal``."""
+        if self.keep is None:  # one layer at a time: a large cache-hit batch must not need [L, n] fp32 at once
+            for l in range(self.num_layers):
+                dst_temporal[l][dst_slots] = self.dequantize(
+                    self.qdata[l][src_slots], self.scale[l][src_slots], dst_temporal.dtype
+                )
+            return
         dst_temporal[:, dst_slots] = self.load(src_slots, dst_temporal.dtype)
 
     def store_from_pool(
@@ -170,16 +226,20 @@ class Int8CheckpointStore:
     ) -> None:
         """Quantize states from an active pool tensor into checkpoint slots (cache
         store / donate)."""
+        if self.keep is None:  # one layer at a time (same per-layer quantization, bounded memory)
+            for l in range(self.num_layers):
+                q, scale = self.quantize(src_temporal[l][src_slots])
+                self.qdata[l][dst_slots] = q
+                self.scale[l][dst_slots] = scale.to(self.scale.dtype)
+            return
         self.store(dst_slots, src_temporal[:, src_slots])
 
     def mem_usage_bytes(self) -> int:
-        return (
-            self.qdata.numel() * self.qdata.element_size()
-            + self.scale.numel() * self.scale.element_size()
-        )
+        return self.qdata.numel() * self.qdata.element_size() + self.scale.numel() * self.scale.element_size()
 
     def bytes_per_slot(self) -> int:
-        return self.mem_usage_bytes() // max(1, self.num_slots)
+        per_unit = self.head_v_dim * self.head_k_dim + self.head_k_dim * self.scale.element_size()
+        return self.num_units * per_unit
 
 
 class MambaCheckpointPool:
@@ -196,9 +256,11 @@ class MambaCheckpointPool:
         device: str,
         temporal_dtype: Optional[torch.dtype] = None,
         slot_backing: Optional[SlotStateVmmOwner] = None,
+        keep: Optional[List[torch.Tensor]] = None,
     ):
         self.num_slots = num_slots
         self.device = device
+        self.keep = keep
         # With a backing owner, ``num_slots`` is the reservation: two checkpoint
         # slots per state slot, backed after capture (finalize_slots).
         self._slot_backing = slot_backing
@@ -210,6 +272,7 @@ class MambaCheckpointPool:
             )
         )
         self.temporal = Int8CheckpointStore(
+            keep=keep,
             num_layers=num_layers,
             num_slots=num_slots + 1,  # slot 0 reserved (matches MambaSlotAllocator)
             num_heads=num_heads,
@@ -286,6 +349,7 @@ class MambaCheckpointPool:
         conv_shapes: List[tuple],
         conv_dtype: torch.dtype,
         temporal_dtype: torch.dtype,
+        num_units: Optional[int] = None,
     ) -> dict:
         """Estimate the pool's HBM footprint (bytes) WITHOUT allocating, so a
         caller can check it against free memory before construction. Mirrors the
@@ -294,8 +358,10 @@ class MambaCheckpointPool:
         slots = num_slots + 1  # slot 0 reserved (matches MambaSlotAllocator)
         scale_isz = torch.empty((), dtype=temporal_dtype).element_size()
         conv_isz = torch.empty((), dtype=conv_dtype).element_size()
-        qdata = num_layers * slots * num_heads * head_v_dim * head_k_dim  # int8 = 1B
-        scale = num_layers * slots * num_heads * head_k_dim * scale_isz
+        # DASC ragged store keeps num_units (< L*H) head-units per slot
+        units = num_units if num_units is not None else num_layers * num_heads
+        qdata = slots * units * head_v_dim * head_k_dim  # int8 = 1B
+        scale = slots * units * head_k_dim * scale_isz
         conv = 0
         for shape in conv_shapes:
             n = 1
@@ -349,6 +415,26 @@ def maybe_init_int8_mamba_checkpoint_pool(
     # an explicit size is allocated now.
     if mamba.int8_mamba_ckpt_size:
         slot_backing = None
+    keep = None
+    wmax = int(getattr(mamba, "dasc_wmax", 0) or 0)
+    if wmax > 0:
+        # DASC (arXiv 2608.30386): drop heads whose weight-derived retention
+        # horizon is <= W_max from the checkpoint. Plan is per TP rank: GDN heads
+        # are sharded on dim 0 (sharded_weight_loader(0)); H here is the LOCAL count.
+        from sglang.srt.distributed import get_tensor_model_parallel_rank
+        from sglang.srt.mem_cache.dasc_plan import build_keep_lists
+        from sglang.srt.runtime_context import get_server_args
+
+        keep = build_keep_lists(
+            model_path=get_server_args().model_path,
+            layer_ids=list(mamba_layer_ids),
+            heads_local=H,
+            tp_rank=get_tensor_model_parallel_rank(),
+            wmax=wmax,
+            device=device,
+        )
+    if keep is not None:
+        slot_backing = None  # the ragged DASC store is allocated now
     kwargs = dict(
         num_layers=len(mamba_layer_ids),
         num_slots=ckpt_size,
@@ -360,7 +446,9 @@ def maybe_init_int8_mamba_checkpoint_pool(
         temporal_dtype=cache_params.dtype.temporal,
     )
 
-    est = MambaCheckpointPool.estimate_mem_usage_bytes(**kwargs)
+    est = MambaCheckpointPool.estimate_mem_usage_bytes(
+        num_units=(sum(int(k.numel()) for k in keep) if keep is not None else None), **kwargs
+    )
     free_bytes = None
     if isinstance(device, str) and device.startswith("cuda"):
         try:
@@ -381,7 +469,9 @@ def maybe_init_int8_mamba_checkpoint_pool(
             f"(currently {ckpt_size}) or --mem-fraction-static."
         )
 
-    pool = MambaCheckpointPool(device=device, slot_backing=slot_backing, **kwargs)
+    pool = MambaCheckpointPool(
+        device=device, slot_backing=slot_backing, keep=keep, **kwargs
+    )
     if slot_backing is not None:
         return pool
     # NOTE: this pool's HBM is NOT subtracted from the KV-cache budget

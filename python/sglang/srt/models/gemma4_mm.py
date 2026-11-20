@@ -1150,35 +1150,18 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         return module_name.startswith("language_model.layers.")
 
     def get_hidden_dim(self, module_name, layer_idx):
-        # return input_dim, output_dim
-        if module_name == "qkv_proj":
-            return (
-                self.config.hidden_size,
-                self.config.head_dim
-                * (
-                    self.config.num_attention_heads
-                    + self.config.num_key_value_heads * 2
-                ),
-            )
-        elif module_name == "o_proj":
-            return (
-                self.config.head_dim * self.config.num_attention_heads,
-                self.config.hidden_size,
-            )
-        elif module_name == "gate_up_proj":
-            assert len(set(self.config.intermediate_size)) == 1, (
-                "Currently SGLang requires uniform intermediate size for all layers. "
-                "Please file an issue if you need support for non-uniform intermediate sizes."
-            )
-            return self.config.hidden_size, self.config.intermediate_size[0] * 2
-        elif module_name == "down_proj":
-            assert len(set(self.config.intermediate_size)) == 1, (
-                "Currently SGLang requires uniform intermediate size for all layers. "
-                "Please file an issue if you need support for non-uniform intermediate sizes."
-            )
-            return self.config.intermediate_size[0], self.config.hidden_size
-        else:
+        # return input_dim, output_dim -- doc tu module that vi Gemma4 khac nhau theo lop
+        layer = self.language_model.layers[layer_idx]
+        mod = {
+            "qkv_proj": layer.self_attn.qkv_proj,
+            "o_proj": layer.self_attn.o_proj,
+            "gate_up_proj": layer.mlp.gate_up_proj,
+            "down_proj": layer.mlp.down_proj,
+        }.get(module_name)
+        if mod is None:
             raise NotImplementedError()
+        mod = getattr(mod, "base_layer", mod)  # luc dung mem pool module da boc ...WithLoRA
+        return mod.input_size, mod.output_size
 
     def get_embed_and_head(self):
         if self.pp_group.world_size > 1:

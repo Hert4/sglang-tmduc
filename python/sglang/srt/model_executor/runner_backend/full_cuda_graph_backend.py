@@ -23,6 +23,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import torch
+from sglang.srt.mem_cache import stepquant_state as _stepquant
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -224,6 +225,11 @@ class FullCudaGraphBackend(BaseGraphBackend):
             else None
         )
 
+        _stepquant.set_mode("mixed" if _stepquant.hybrid() else None)
+        _sq_pools = _stepquant.async_pools()
+        if _sq_pools:
+            _stepquant.configure(_sq_pools, shape_key.size)
+
         # Two warmups so kernels are loaded and one-time setup is paid before capture.
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
         warmup_output = None
@@ -275,7 +281,8 @@ class FullCudaGraphBackend(BaseGraphBackend):
             SKIPPABLE.capturing() if keep_graph else nullcontext(),
         ):
             self._precarve.mint()
-            out = forward_fn()
+            with _stepquant.defer(_sq_pools) as _sq_tasks:
+                out = forward_fn()
             if self._reuse_output_buffer:
                 output_buffer = self._output_buffer
                 assert output_buffer is not None
@@ -287,6 +294,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         if keep_graph:
             graph.instantiate()
         _upload_cuda_graph(graph, self._capture_stream)
+        graph = _stepquant.wrap_graph(graph, _sq_tasks)
 
         if profiler is not None:
             profiler.step()
@@ -295,6 +303,19 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._outputs[shape_key] = out
         # Captured kernels can read tensors owned only by the dummy batch.
         self._capture_inputs[shape_key] = capture_inputs
+        if _stepquant.hybrid():  # second variant for batches with no cold slot: plain fp32 decode
+            _stepquant.set_mode("hot")
+            hot_graph = torch.cuda.CUDAGraph()
+            with (
+                graph_pool_capture_scope(),
+                graph_ctx(cuda_graph=hot_graph, pool=self._pool, stream=self._capture_stream),
+            ):
+                self._precarve.mint()
+                hot_out = forward_fn()
+            _upload_cuda_graph(hot_graph, self._capture_stream)
+            self._graphs[(shape_key, "sqhot")] = hot_graph
+            self._outputs[(shape_key, "sqhot")] = hot_out
+        _stepquant.set_mode(None)
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -309,6 +330,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
+        shape_key = _stepquant.graph_key(shape_key, self._graphs)
         graph = self._graphs[shape_key]
         SKIPPABLE.apply(graph)
         with graph_pool_replay_scope():

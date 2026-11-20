@@ -4014,6 +4014,8 @@ class Scheduler(
         batch_ingress = self._can_batch_linker_ingress_request(recv_req)
         if not batch_ingress:
             self._flush_linker_ingress_batch()
+        from sglang.srt.managers import jev_engine
+        jev_engine.ghi(self, recv_req)  # jev r10
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None
@@ -6099,6 +6101,8 @@ class Scheduler(
             can_run_list=can_run_list, running_batch=running_batch, adder=adder
         )
 
+        from sglang.srt.managers import jev_engine
+        can_run_list = jev_engine.them(self, can_run_list, adder)  # jev r10
         set_time_batch(can_run_list, "set_forward_entry_time")
 
         batch_chunked_req = (
@@ -6147,6 +6151,8 @@ class Scheduler(
 
         new_batch.prepare_for_extend()
         self.sampling_params_pool.admit(new_batch.reqs)
+        from sglang.srt.managers import jev_engine
+        jev_engine.noi(new_batch)  # jev r10
 
         protect_prefill_windows(
             can_run_list, prefill_aware=self.tp_worker.model_runner.prefill_aware_swa
@@ -7248,7 +7254,7 @@ class Scheduler(
             self.request_retirer.release(probe, checkpoint=False)
 
     def maybe_send_health_check_signal(self):
-        if self.return_health_check_ipcs:
+        while self.return_health_check_ipcs:
             # Return some signal for the health check.
             # This is used to prevent the health check signal being blocked by long context prefill.
             # However, one minor issue is that this code path does not check the status of detokenizer manager.

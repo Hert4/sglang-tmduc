@@ -329,7 +329,12 @@ class TritonAttnBackend(AttentionBackend):
         # verify_splitkv.py); else fall back to extend_attention_fwd. On CUDA that
         # fallback loops the whole prefix serially per (seq, head), so long-context
         # verify degrades linearly with prefix length.
-        self.use_verify_splitkv = (_is_cuda or is_gfx95_supported()) and self.topk == 1
+        # tmduc: SGLANG_ENABLE_SPLITKV_VERIFY=0 opts out (prod NEXTN configs set it).
+        self.use_verify_splitkv = (
+            (_is_cuda or is_gfx95_supported())
+            and self.topk == 1
+            and envs.SGLANG_ENABLE_SPLITKV_VERIFY.get()
+        )
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         # The grouped-head verify kernel is tuned for Kimi-K3 MLA and Qwen3.5
         # GQA with exactly one TP-local KV head.
@@ -338,6 +343,10 @@ class TritonAttnBackend(AttentionBackend):
             self.topk,
             self.use_mla,
             self.use_verify_splitkv,
+        ) or (
+            __import__("os").environ.get("SGLANG_VERIFY_SHARED_KV") == "1"
+            and self.use_verify_splitkv
+            and not self.use_mla
         )
         # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
         # SWA verify kernel + one-launch verify metadata.
@@ -2296,7 +2305,9 @@ class TritonAttnBackend(AttentionBackend):
         if self.verify_mla_draft_fwd is not None:
             verify_fwd = self.verify_mla_draft_fwd
             verify_options = {"bf16_dot": self.draft_bf16_dot}
-        elif self.use_verify_shared_kv:
+        elif self.use_verify_shared_kv and not (
+            sliding_window_size is not None and sliding_window_size > 0
+        ):
             verify_fwd = self.verify_shared_kv_fwd
         elif self.use_verify_splitkv:
             verify_fwd = self.verify_splitkv_fwd

@@ -95,6 +95,11 @@ from sglang.srt.entrypoints.openai.serving_base import (
     OpenAIServingBase,
     request_chat_template_error,
 )
+from sglang.srt.entrypoints.openai import jev, probe_guard
+from sglang.srt.entrypoints.openai import admission as _admission
+# >>> specprefill
+from sglang.srt.entrypoints.openai import specprefill as _specprefill
+# <<< specprefill
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
     ToolCallConstraintCache,
@@ -2742,6 +2747,7 @@ class OpenAIServingChat(OpenAIServingBase):
             processed_messages,
             require_reasoning=adapted_request.require_reasoning,
         )
+        probe_guard.attach(self, adapted_request, request)
         return adapted_request, request
 
     def _tool_call_stripped_excludes(self) -> tuple[str, str] | None:
@@ -4085,6 +4091,17 @@ class OpenAIServingChat(OpenAIServingBase):
             and raw_request.headers.get("x-sgl-messages-stream") == "1"
         ):
             request._is_anthropic_messages = True
+        # >>> specprefill
+        await _specprefill.maybe_compress(self, adapted_request, request)
+        # <<< specprefill
+        # Jev r20: stream=true cung di jev, JSON xong mot luc nen dong goi lai thanh SSE.
+        jev_plan = jev.eligible(self, adapted_request, request)
+        if jev_plan is not None:
+            jev_resp = await jev.run(self, adapted_request, request, raw_request, jev_plan)
+            if jev_resp is not None:
+                if _admission.MODE != "off":
+                    _admission.finish(adapted_request)
+                return jev.thanh_stream(request, jev_resp)
         wire_response = self.chat_wire.new_response(request, created=int(time.time()))
         generator = self._generate_chat_stream(
             adapted_request, request, raw_request, wire=wire_response
@@ -4195,7 +4212,9 @@ class OpenAIServingChat(OpenAIServingBase):
                     ),
                 )
 
-        stream = self.tokenizer_manager.generate_request(adapted_request, raw_request)
+        stream = probe_guard.generate(  # tmduc: probe guard wraps generate_request
+            self.tokenizer_manager, adapted_request, raw_request
+        )
         try:
             include_usage, continuous_usage_stats = should_include_usage(
                 request.stream_options,
@@ -4583,6 +4602,17 @@ class OpenAIServingChat(OpenAIServingBase):
         raw_request: Request,
     ) -> ChatCompletionResponse | ErrorResponse | Response:
         """Handle non-streaming chat completion request"""
+        # >>> specprefill
+        await _specprefill.maybe_compress(self, adapted_request, request)
+        # <<< specprefill
+        # Jev: schema toan enum/boolean -> 1 prefill + K request 1-token thay vi
+        # sinh JSON tuan tu. None = khong du dieu kien, hoac ung vien rot khoi
+        # top-k -> di duong xgrammar nhu cu.
+        jev_plan = jev.eligible(self, adapted_request, request)
+        if jev_plan is not None:
+            jev_resp = await jev.run(self, adapted_request, request, raw_request, jev_plan)
+            if jev_resp is not None:
+                return jev_resp
         wire = self.chat_wire.new_response(request, created=int(time.time()))
         if request._web_tools is not None:
             response = await self._chat_with_web_search(
@@ -4615,8 +4645,8 @@ class OpenAIServingChat(OpenAIServingBase):
         ),
     ) -> ChatCompletionResponse | ErrorResponse | ORJSONResponse:
         try:
-            ret = await self.tokenizer_manager.generate_request(
-                adapted_request, raw_request
+            ret = await probe_guard.generate(
+                self.tokenizer_manager, adapted_request, raw_request
             ).__anext__()
         except ValueError as e:
             return self.create_error_response(str(e))

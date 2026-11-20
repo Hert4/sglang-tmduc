@@ -39,6 +39,8 @@ import triton.language as tl
 from sglang.srt.utils import is_hip
 
 _MIN_BLOCK_KV = 32
+import os as _os
+_SWA_SPLITS = int(_os.environ.get("SGLANG_SPLITKV_SWA_SPLITS", "4"))
 
 # AMD/CDNA-only Triton launch hints (waves_per_eu, matrix_instr_nonkdim); NVIDIA's
 # Triton rejects these kwargs, so only pass them on ROCm. The kernel itself is
@@ -142,6 +144,7 @@ def _verify_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MIN_BLOCK_KV: tl.constexpr,
+    SLIDING_WINDOW_SIZE: tl.constexpr = -1,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -208,6 +211,13 @@ def _verify_prefix_stage1(
             qk *= sm_scale * k_scale  # fp8 dequant of prefix K (k_scale==1 if bf16)
             # NO causal mask: full prefix is visible to all draft tokens.
             qk = tl.where(n_mask[None, :], qk, float("-inf"))
+            if SLIDING_WINDOW_SIZE > 0:
+                qk = tl.where(
+                    (cur_batch_seq_len + offs_l[:, None])
+                    <= (offs_n[None, :] + SLIDING_WINDOW_SIZE),
+                    qk,
+                    float("-inf"),
+                )
 
             # V block: [BLOCK_N, Dv]
             offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
@@ -218,8 +228,9 @@ def _verify_prefix_stage1(
             )
 
             n_e_max = tl.maximum(tl.max(qk, 1), e_max)
-            re_scale = tl.exp(e_max - n_e_max)
-            p = tl.exp(qk - n_e_max[:, None])
+            m_safe = tl.where(n_e_max == float("-inf"), 0.0, n_e_max)
+            re_scale = tl.exp(e_max - m_safe)
+            p = tl.exp(qk - m_safe[:, None])
             acc *= re_scale[:, None]
             acc += tl.dot(p.to(v.dtype), v)
             e_sum = e_sum * re_scale + tl.sum(p, 1)
@@ -237,7 +248,7 @@ def _verify_prefix_stage1(
         )
         tl.store(
             Att_Out + offs_o,
-            acc / e_sum[:, None],
+            acc / tl.where(e_sum == 0.0, 1.0, e_sum)[:, None],
             mask=mask_l[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
         )
 
@@ -459,7 +470,7 @@ class VerifySplitKV:
     def _alloc(self, max_bs):
         # prefix split partials (fp32), sized for the maximum batch size.
         self.max_bs = max_bs
-        self.att_out = torch.empty(
+        self.att_out = torch.zeros(
             (max_bs, self.h_q, self.n_splits, self.l_pad, self.v_head_dim),
             dtype=torch.float32,
             device=self.device,
@@ -486,6 +497,7 @@ class VerifySplitKV:
         sm_scale,
         k_scale,
         v_scale,
+        sliding_window_size=-1,
     ):
         grid = (bs, self.h_q, self.n_splits)
         _verify_prefix_stage1[grid](
@@ -522,6 +534,7 @@ class VerifySplitKV:
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             BLOCK_N=self.block_n,
             MIN_BLOCK_KV=_MIN_BLOCK_KV,
+            SLIDING_WINDOW_SIZE=sliding_window_size,
             num_warps=self.num_warps,
             num_stages=1,
             **_AMD_LAUNCH_KWARGS,
@@ -583,6 +596,7 @@ class VerifySplitKV:
         k_scale=1.0,
         v_scale=1.0,
         sinks=None,
+        sliding_window_size=-1,
     ):
         if o_out is None:
             o_out = torch.empty(
@@ -605,6 +619,7 @@ class VerifySplitKV:
             sm_scale,
             k_scale,
             v_scale,
+            sliding_window_size,
         )
         # 2+3+4. fused combine + draft-draft + merge (+ sink)
         self._run_combine_kernel(
@@ -684,8 +699,9 @@ def can_handle(
     speculative topk == 1. The caller therefore MUST gate enablement on topk == 1
     (TritonAttnBackend does: ``use_verify_splitkv = ... and self.topk == 1``).
     At topk > 1 the tree is not causal and this path must stay disabled."""
-    # No exotic features (sinks excepted, checked below).
-    if sliding_window_size is not None and sliding_window_size > 0:
+    # Sliding window (tmduc: Gemma SWA) and sinks (upstream: gpt-oss) are each
+    # supported; their combination is untested -> fall back.
+    if sinks is not None and sliding_window_size is not None and sliding_window_size > 0:
         return False
     if logit_cap and logit_cap > 0:
         return False
@@ -737,6 +753,8 @@ def can_handle(
     except (TypeError, ValueError):
         return False
     if mle < 1:
+        return False
+    if sliding_window_size is not None and 0 < sliding_window_size < mle:
         return False
     # The packed extend tensor must hold exactly bs * max_len_extend rows
     # (constant extend len). This is a pure shape check (no sync) and rejects
@@ -830,6 +848,8 @@ def verify_splitkv_fwd(
     # active splits (the rest emit the -inf lse sentinel, ignored in stage2).
     avg_seqlen = kv_indices.shape[0] / max(1, bs)
     n_splits = choose_n_splits(avg_seqlen)
+    if sliding_window_size is not None and sliding_window_size > 0:
+        n_splits = _SWA_SPLITS
 
     # Size scratch by the stable max_bs (backend passes req_to_token_pool size);
     # fall back to this call's bs if not provided / smaller.
@@ -859,6 +879,7 @@ def verify_splitkv_fwd(
         k_scale=k_scale,
         v_scale=v_scale,
         sinks=sinks,
+        sliding_window_size=int(sliding_window_size or -1),
     )
 
     return True

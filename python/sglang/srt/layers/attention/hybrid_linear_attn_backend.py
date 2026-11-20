@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional, Union
 import torch
 import triton
 import triton.language as tl
+from sglang.srt.mem_cache import stepquant_state as _stepquant
 
 from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
 from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
@@ -1362,6 +1363,9 @@ class MambaAttnBackendBase(AttentionBackend):
         indices are shared across layers and every layer's state is final by
         then, so the result is identical."""
         if forward_batch.mamba_track_mask is None:
+            return
+        if _stepquant.is_packed(ssm_states):
+            _stepquant.track_decode(self, forward_batch, cache_indices, layer_id)
             return
         if layer_id is not None:
             pools = self._track_pools()

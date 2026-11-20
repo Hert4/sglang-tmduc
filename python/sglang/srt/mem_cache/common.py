@@ -563,6 +563,9 @@ def holds_kv_resources(req: Req) -> bool:
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
+    if getattr(req, '_jev_L', None) is not None:  # jev r10: nhanh chi tra KV cua chinh no
+        from sglang.srt.managers import jev_engine
+        return jev_engine.tha(req, tree_cache)
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:
         assert req.kv.is_kv_released

@@ -88,6 +88,8 @@ KV_CACHE_DTYPE_CHOICES = list(BUILT_IN_KV_CACHE_DTYPES)
 
 ATTENTION_BACKEND_CHOICES = [
     # Common
+    "compactattn",
+    "flashprefill",
     "triton",
     "torch_native",
     "flex_attention",
@@ -295,6 +297,7 @@ LINEAR_ATTN_KERNEL_BACKEND_CHOICES = [
     "nvidia_kda",
     "ptx_kda",
     "helion",
+    "flashqla",
     "intel_xpu",
 ]
 

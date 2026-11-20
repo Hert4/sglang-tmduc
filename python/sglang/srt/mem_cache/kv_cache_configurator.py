@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 import torch
+from sglang.srt.mem_cache import stepquant_state as _stepquant
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
@@ -4005,6 +4006,8 @@ class KVCacheConfigurator:
             and self.post_capture_kv_active
             and not self.is_draft_worker
             and not get_memory().enable_unified_memory
+            # STEPQuant allocates its packed state itself, sized before capture.
+            and not _stepquant.enabled()
             and get_schedule().max_mamba_cache_size is None
             and not (
                 (
@@ -4496,6 +4499,11 @@ class KVCacheConfigurator:
             else fused_state_entry
         )
         stage_per_req = int(per_req * pp_layer_scale)
+        if _stepquant.enabled():
+            from sglang.srt.runtime_context import get_server_args
+
+            _stepquant.validate(get_server_args())
+            stage_per_req = _stepquant.per_slot_bytes(config.mamba2_cache_params)
 
         has_spec_dec = not self.spec_algorithm.is_none()
         # ReplaySSM drops the per-step intermediate_ssm scratch, so its mamba budget

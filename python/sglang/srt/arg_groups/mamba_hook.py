@@ -26,6 +26,50 @@ def handle_mamba_backend(server_args: Any):
             f"integer, got {cfg.mamba_max_states_per_path}."
         )
 
+    if cfg.enable_mamba_tail_replay:
+        if not 0.0 < cfg.mamba_tail_replay_ratio < 1.0:
+            raise ValueError(
+                "--mamba-tail-replay-ratio must be between 0 and 1, got "
+                f"{cfg.mamba_tail_replay_ratio}."
+            )
+        if cfg.mamba_tail_replay_min_tokens < 0:
+            raise ValueError(
+                "--mamba-tail-replay-min-tokens must be non-negative, got "
+                f"{cfg.mamba_tail_replay_min_tokens}."
+            )
+        if cfg.disable_radix_cache:
+            raise ValueError(
+                "--enable-mamba-tail-replay needs the radix cache: it widens a "
+                "prefix match, and there are no matches without it."
+            )
+        if cfg.radix_cache_backend is not None:
+            raise ValueError(
+                "--enable-mamba-tail-replay only supports the built-in unified "
+                f"radix cache; --radix-cache-backend={cfg.radix_cache_backend!r} "
+                "reuses a prefix through its own match path."
+            )
+        if cfg.enable_hierarchical_cache:
+            raise ValueError(
+                "--enable-mamba-tail-replay is not supported together with "
+                "--enable-hierarchical-cache: moving the match anchor past the "
+                "newest cached state is untested against host prefetch and "
+                "load-back. Disable one of them."
+            )
+        # Tail replay rebuilds the recurrent state from an approximation, and
+        # block-sparse prefill drops KV blocks the replay would otherwise read.
+        # Together the two compound on the long prompts each is meant to speed up.
+        if getattr(cfg, "prefill_attention_backend", None) == "flashprefill":
+            logger.warning(
+                "--enable-mamba-tail-replay together with the flashprefill "
+                "block-sparse prefill backend stacks two approximations on the same "
+                "request once the sparse gate (--flashprefill-min-sparse-kv-len=%s) "
+                "opens. Measure output quality on prompts longer than that gate "
+                "before trusting the combination.",
+                getattr(cfg, "flashprefill_min_sparse_kv_len", "?"),
+            )
+        # The Python TreeCore implements it; tree_core_registry falls back to Python
+        # from the default Rust core when this flag is on.
+
     if cfg.enable_mamba_cache_stochastic_rounding:
         if cfg.mamba_ssm_dtype != "float16":
             raise ValueError(
@@ -77,6 +121,11 @@ def handle_int8_mamba_checkpoint(server_args: Any):
     # checkpoint slots as bf16 active slots (wrong pool / out-of-range).
     # Reject the combination up front rather than silently corrupting state.
     cfg = resolving_view(server_args)
+    if getattr(cfg, "dasc_wmax", 0) and not cfg.enable_int8_mamba_checkpoint:
+        raise ValueError(
+            "--dasc-wmax compresses the int8 mamba checkpoint pool; it requires "
+            "--enable-int8-mamba-checkpoint."
+        )
     if not cfg.enable_int8_mamba_checkpoint:
         return
     if cfg.enable_hierarchical_cache:

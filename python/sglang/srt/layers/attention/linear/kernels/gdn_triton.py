@@ -2,6 +2,7 @@ import functools
 from typing import Optional
 
 import torch
+from sglang.srt.mem_cache import stepquant_state as _stepquant
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -163,6 +164,12 @@ class TritonGDNKernel(LinearAttnKernelBase):
             output tensor of shape [1, B, HV, V] matching the existing
             decode kernel output layout.
         """
+        if _stepquant.is_packed(ssm_states):
+            return _stepquant.decode_step(
+                self, ssm_states, mixed_qkv, a, b, cache_indices, A_log=A_log,
+                dt_bias=dt_bias, scale=scale, num_v_heads=num_v_heads,
+                head_v_dim=head_v_dim,
+            )
         B = mixed_qkv.shape[0]
         # Packed kernel expects output shape [B, 1, HV, V]
         out = mixed_qkv.new_empty(B, 1, num_v_heads, head_v_dim)

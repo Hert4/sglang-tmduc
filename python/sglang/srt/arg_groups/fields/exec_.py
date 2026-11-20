@@ -551,6 +551,73 @@ class ExecKernel(msgspec.Struct):
     ] = None
 
 
+    # ---- tmduc
+    flashprefill_attention_sink: A[
+        int,
+        "Number of always-selected sink blocks at the start of the sequence.",
+    ] = 2
+    flashprefill_window: A[
+        int,
+        "Local sliding-window size, in blocks, always selected.",
+    ] = 4
+    flashprefill_abs_threshold: A[
+        float,
+        "Max-based dynamic threshold alpha in (0, 1]. A block is kept when its tile-level score energy is at least alpha times the largest block energy in the same (KV head, Q tile) segment. Larger is sparser.",
+    ] = 1.0
+    flashprefill_full_attention_layers: A[
+        int,
+        "Keep the first N layers on dense attention (0-based layer_id < N).",
+    ] = 0
+    flashprefill_last_n_blocks: A[
+        int,
+        "Number of trailing blocks always selected.",
+    ] = 2
+    flashprefill_min_sparse_q_len: A[
+        int,
+        "Batches whose max Q length is at or below this fall back to dense attention entirely. Set to 0 to always allow sparsity.",
+    ] = 4096
+    flashprefill_min_sparse_kv_len: A[
+        int,
+        "Batches whose max KV length is at or below this fall back to dense attention entirely. Index-construction cost is paid at every length while the saving scales with KV length, so below the crossover the batch pays more than it saves. Unlike --flashprefill-min-sparse-q-len this stays meaningful under chunked prefill, where the max Q length equals the chunk size at every chunk. 0 disables the gate.",
+    ] = 0
+    flashprefill_dense_fa_version: A[
+        int,
+        "FlashAttention version for the dense delegate inside the flashprefill backend. "
+        "3 keeps the original behaviour; 4 is required by models v3 rejects, such as Gemma4 on Hopper.",
+    ] = 3
+    flashprefill_k_block_n: A[
+        int,
+        "Logical K-block size in tokens for scoring and selection; a power-of-two multiple of 64, expanded into 64-token attention tiles by the index builder.",
+    ] = 64
+    flashprefill_use_mean_correction: A[
+        bool,
+        "Enable the zero-order mean correction: unselected KV blocks contribute their pooled K/V means inside the attention epilogue (forward only).",
+    ] = False
+    compactattn_select: A[
+        str,
+        "Prefix selection policy: all keeps every prefix token (correctness gate: output matches dense fa4); strided keeps sinks + trailing window + an even stride; score ranks blocks by pooled-K against pooled-Q.",
+    ] = "all"
+    compactattn_block_n: A[
+        int,
+        "KV block size in tokens for selection.",
+    ] = 64
+    compactattn_topk_blocks: A[
+        int,
+        "Total prefix blocks kept per request, sinks and trailing window included.",
+    ] = 64
+    compactattn_sink_blocks: A[
+        int,
+        "Leading blocks always kept.",
+    ] = 2
+    compactattn_local_blocks: A[
+        int,
+        "Trailing prefix blocks always kept.",
+    ] = 4
+    compactattn_min_prefix_len: A[
+        int,
+        "Batches whose longest prefix is at or below this stay dense.",
+    ] = 8192
+
 class ExecMamba(msgspec.Struct):
     """Namespace ``exec.mamba``."""
 
@@ -636,6 +703,23 @@ class ExecMamba(msgspec.Struct):
             choices=[2, 3],
         ),
     ] = 2
+    enable_mamba_tail_replay: A[
+        bool,
+        "Reuse a matched prefix past the newest cached Mamba state: the linear-attention "
+        "state is rebuilt by replaying only a short tail of that prefix from a zero state, "
+        "while the exact full-attention KV of the whole prefix is reused. Approximate: the "
+        "rebuilt state is close to, not equal to, the state a full prefill would produce.",
+    ] = False
+    mamba_tail_replay_ratio: A[
+        float,
+        "Fraction of the matched prefix replayed to rebuild the linear-attention state "
+        "when --enable-mamba-tail-replay is on. Larger is more faithful and slower.",
+    ] = 0.05
+    mamba_tail_replay_min_tokens: A[
+        int,
+        "Lower bound, in tokens, on the replayed tail. Also the shortest reuse gain worth "
+        "taking: tail replay is skipped when it would not reach past the newest cached state.",
+    ] = 512
     enable_mamba_cache_stochastic_rounding: A[
         bool,
         "Enable stochastic rounding when writing FP16 Mamba SSM cache states. Requires --mamba-ssm-dtype float16 and CUDA. With --mamba-backend triton, requires SM100.",
@@ -739,6 +823,12 @@ class ExecMamba(msgspec.Struct):
         "Enable the ReplaySSM spec-verify: fold-every-commit -- a per-slot raw-input window replaces the recurrent verify's per-draft full-state snapshots. GDN or KDA hybrid linear-attn models and Nemotron-H Mamba2 layers (with --mamba-backend flashinfer), linear-chain (--speculative-eagle-topk in {None, 1}) only.",
     ] = False
 
+
+    # ---- tmduc
+    dasc_wmax: A[
+        int,
+        "DASC (arXiv 2608.30386): drop linear-attn heads whose weight-derived retention horizon is <= W_max tokens from the int8 checkpoint pool (dasc-nr: omitted heads reload as zero). 0 = off. Requires --enable-int8-mamba-checkpoint.",
+    ] = 0
 
 class ExecGraph(msgspec.Struct):
     """Namespace ``exec.graph``."""

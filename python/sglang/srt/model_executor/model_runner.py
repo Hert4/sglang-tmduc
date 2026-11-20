@@ -120,7 +120,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
 from sglang.srt.kv_canary.api import install_canary
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager, context_tuple
 from sglang.srt.kv_canary.token_oracle.install import install_token_oracle_from_env
-from sglang.srt.layers import deep_gemm_wrapper, model_parallel
+from sglang.srt.layers import deep_gemm_wrapper, model_parallel, probe_scorer
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.attention.linear.verify_scratch_writers import (
     check_verify_scratch_writers,
@@ -1898,6 +1898,8 @@ class ModelRunner:
         # Pre-expand RoPE cache before CUDA Graph capture
         reserve_rope_cache_for_long_sequences(self.model, self.model_config)
 
+        probe_scorer.maybe_install(self.model, spec_algorithm=self.spec_algorithm)
+
     def start_startup_weight_load(self) -> None:
         assert self.startup_weight_load is not None
         self.startup_weight_load.start_prefetch()
@@ -2477,10 +2479,14 @@ class ModelRunner:
                 forward_batch.mamba_cow_rows = ()
             if state.ckpt_pool is not None:
                 # int8 checkpoints: dequantize src int8 ckpt slot into the active bf16 dst.
+                # tmduc: src is a ckpt-pool slot (own allocator); dst is an active slot,
+                # virtual on the unified pool, so translate it like the dense branch.
                 state.ckpt_pool.load_to_active(
                     state.pool,
                     forward_batch.mamba_cow_src_indices,
-                    forward_batch.mamba_cow_dst_indices,
+                    self.runner_ids.state_ids(pool.state_sub_pool).ids(
+                        forward_batch.mamba_cow_dst_indices
+                    ),
                 )
             else:
                 # mamba_pool is a pure PHYSICAL store; translate both COW slot ids.

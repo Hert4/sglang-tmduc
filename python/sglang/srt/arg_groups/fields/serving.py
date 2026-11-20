@@ -68,6 +68,24 @@ class Serving(msgspec.Struct):
         bool, "If set, skip init tokenizer and pass input_ids in generate request."
     ] = False
 
+    # ---- tmduc
+    enable_jev: A[
+        bool,
+        "Parallel constrained decoding (Jev) for json_schema responses whose fields "
+        "are all enum/boolean: one prefill + one 1-token request per field instead of "
+        "sequential grammar decoding. Fields are scored independently of each other; "
+        "do not use for schemas with fields that depend on one another.",
+    ] = False
+    probe_guard_heads: A[
+        Optional[str],
+        "Comma-separated .npz linear probe heads (w, b, tau, taps) for the probe guard: head 0 triggers "
+        "rollback + safety reminder, head 1 stops the response. Requests opt in with "
+        "custom_params={\"probe_guard\": true}. Needs --enable-return-hidden-states, no speculative decoding.",
+    ] = None
+    probe_guard_default: A[
+        bool, "Apply the probe guard to every chat request, not only those that opt in."
+    ] = False
+
     # -------------------------------------------------------------------------
     # HTTP server
     # -------------------------------------------------------------------------

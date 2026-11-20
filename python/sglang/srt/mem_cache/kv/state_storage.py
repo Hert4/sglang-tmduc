@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Dict, Iterator, List, Optional
 import msgspec
 import torch
 
+from sglang.srt.mem_cache import stepquant_state as _stepquant
+
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.utils.device import async_h2d
 
@@ -197,7 +199,14 @@ class StateStorage:
         count = len(needing) + per_request * len(untracked)
         mids = buffers = None
         if count:
-            slots = self.slots.alloc(count)
+            if _stepquant.hotcold(self.slots):
+                # tmduc STEPQuant: same layout, each request's slots of one kind.
+                slots = _stepquant.alloc_acquire(
+                    self.slots, needing, untracked, per_request,
+                    self.fresh_request_slots(table),
+                )
+            else:
+                slots = self.slots.alloc(count)
             if slots is None:
                 raise StateSlotsExhausted(
                     "Not enough space for mamba cache or its ping pong idx, try to "
@@ -274,7 +283,10 @@ class StateStorage:
         """Return False if slots are exhausted. Lazy mode starts with one slot
         and a -1 sentinel for the second; normal mode allocates all slots.
         """
-        slots = self.slots.alloc(table.mamba_initial_tracking_slots)
+        # tmduc STEPQuant: tracking slots take the kind of the request's own slot.
+        slots = _stepquant.alloc_like(
+            self.slots, table.mamba_initial_tracking_slots, req
+        )
         if slots is None:
             return False
         self._hand_out_tracking(table, [req], slots)

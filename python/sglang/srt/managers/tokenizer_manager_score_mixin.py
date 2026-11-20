@@ -424,7 +424,9 @@ class TokenizerManagerScoreMixin:
                 )
                 scores.append(score_list)
                 if return_token_logprobs:
-                    token_logprobs.append([logprobs[token] for token in labels])
+                    token_logprobs.append(
+                        [logprobs.get(t, float("-inf")) for t in labels]
+                    )
         else:
             for result in results:
                 embedding = result.get("embedding", None)

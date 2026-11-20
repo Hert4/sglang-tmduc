@@ -58,8 +58,12 @@ from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+import os
 from sglang.srt.layers.quantization.utils import reads_scoped_fused_shards
-from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
+# >>> specprefill
+from sglang.srt.layers import specprefill_score as _specprefill_score
+# <<< specprefill
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
@@ -489,6 +493,10 @@ class Gemma4Attention(nn.Module):
             is_neox_style=True,
         )
 
+        if os.environ.get("SGL_NONCAUSAL") == "1" and layer_id == 0:
+            from sglang.srt.server_args import get_global_server_args
+            _a = get_global_server_args()
+            assert _a.disable_radix_cache and not (_a.chunked_prefill_size or 0) > 0, "SGL_NONCAUSAL=1 can --disable-radix-cache --chunked-prefill-size -1"
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
@@ -500,6 +508,7 @@ class Gemma4Attention(nn.Module):
             graph_layer_id=self.layer_id,
             logit_cap=0.0,
             sliding_window_size=self.sliding_window,
+            attn_type=AttentionType.ENCODER_ONLY if os.environ.get("SGL_NONCAUSAL") == "1" and layer_type != "sliding_attention" else AttentionType.DECODER,
             quant_config=quant_config,
             prefix=add_prefix("attn", prefix),
         )
@@ -601,6 +610,12 @@ class Gemma4Attention(nn.Module):
             forward_batch=forward_batch,
             save_kv_cache=not self.is_kv_shared_layer,
         )
+        # >>> specprefill
+        if _specprefill_score.ENABLED and k is not None:
+            _specprefill_score.capture(self.layer_id, self.config, q, k, forward_batch,
+                                       self.num_heads, self.num_kv_heads, self.head_dim, self.attn.scaling,
+                                       getattr(self.attn, "k_scale_float", None))
+        # <<< specprefill
         if attn_output.dim() == 3:
             attn_output = attn_output.flatten(-2, -1)
         # pass output_tensor only when given: LoRA-wrapped layers do not take it

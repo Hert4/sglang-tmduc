@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.mem_cache import stepquant_state as _stepquant
+
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -934,9 +936,10 @@ class MambaComponent(TreeComponent):
     def _try_alloc_mamba_slot(
         self, req: Optional[Req] = None
     ) -> Optional[torch.Tensor]:
-        """Allocate a slot after eviction, or return None if all states are locked."""
+        """Allocate a slot after eviction, or return None if all states are locked
+        (STEPQuant: same kind as req's)."""
         storage, sub_pool = self._state()
-        slot = storage.take_state_slots(sub_pool, 1)
+        slot = _stepquant.take_state_slot_like(storage, sub_pool, req)
         if slot is None:
             if req is not None and get_exec().mamba.enable_mamba_extra_buffer_lazy:
                 lock = req.lock
@@ -962,7 +965,7 @@ class MambaComponent(TreeComponent):
                 slot = storage.take_state_slots(sub_pool, 1)
         if slot is None:
             self.cache.evict_for_alloc(KVDemand(state_slots=1))
-            slot = storage.take_state_slots(sub_pool, 1)
+            slot = _stepquant.take_state_slot_like(storage, sub_pool, req)
         return slot
 
     def checkpoint_takes_state_slot(self, req: Req) -> bool:
@@ -1027,6 +1030,9 @@ class MambaComponent(TreeComponent):
         return slot
 
     def _commit_int8_checkpoint(self, active_slots: torch.Tensor) -> torch.Tensor:
+        # tmduc: active_slots are virtual ids on the unified pool; store_from_active
+        # reads the physical mamba store (identity translate on a static pool).
+        active_slots = self.cache.req_to_token_pool.translate_mamba_indices(active_slots)
         ckpt_slot = self._alloc_int8_ckpt_slot()
         storage, sub_pool = self._state()
         storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
@@ -1132,6 +1138,8 @@ class MambaComponent(TreeComponent):
         token_ids_len: int,
         is_finished: bool,
     ) -> Optional[int]:
+        if _stepquant.uncacheable(req):
+            return 0  # STEPQuant: its slots differ in kind, so decode tracking skipped it
         if self.cache.enable_mamba_extra_buffer:
             cache_len = req.kv.mamba_last_track_seqlen
         else:

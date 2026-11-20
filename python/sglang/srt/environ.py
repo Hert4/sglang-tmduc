@@ -769,6 +769,9 @@ class Envs:
     # Compact extend-attention scheduler tile-budget admission (AMD/HIP-only).
     # Budget <= 0 disables; >0 sets the max prefix-extend tiles per batch.
     SGLANG_PREFILL_TILE_BUDGET = EnvInt(0)
+    # tmduc: split-KV target-verify on any GPU (upstream #48399 made it gfx95-only
+    # and dropped this env); prod Gemma4-31B NEXTN relies on it on NVIDIA.
+    SGLANG_ENABLE_SPLITKV_VERIFY = EnvBool(True)
     # Tile-budget mode: "compact" (default, counts actual per-request tiles) or
     # "legacy" (rectangular grid, max_extend_len-shaped).
     # Internal/testing only - users should not need to change this.

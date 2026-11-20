@@ -446,6 +446,27 @@ def handle_linear_attn_backend(server_args: Any):
             "--linear-attn-prefill-backend flydsl and keep decode/verify on triton."
         )
 
+    # FlashQLA is likewise a prefill-only GDN kernel (no decode kernel): error
+    # on an explicit decode choice, and fall back to triton decode when it was
+    # only inherited from base=flashqla (prefill keeps FlashQLA).
+    if decode == "flashqla":
+        if cfg.linear_attn_decode_backend == "flashqla":
+            raise ValueError(
+                "--linear-attn-decode-backend flashqla is not supported: "
+                "FlashQLA is prefill-only. Use "
+                "--linear-attn-prefill-backend flashqla (decode stays on triton)."
+            )
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            linear_attn_decode_backend="triton",
+        )
+        decode = "triton"
+        logger.info(
+            "FlashQLA is prefill-only; using triton for GDN decode "
+            "(FlashQLA stays on prefill)."
+        )
+
     if (
         decode == "flashinfer"
         and get_platform().is_cuda

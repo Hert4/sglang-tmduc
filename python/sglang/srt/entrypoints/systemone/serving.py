@@ -4,20 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import base64
+import binascii
 import json
 import math
+import os
+import re
 import string
 from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
+import msgspec
 import pybase64
+import torch
 from fastapi import Request
 from PIL import Image
 
+from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentImageURL
 from sglang.srt.entrypoints.openai.serving_decisions import (
+    ASSET_CLOSE,
+    ASSET_OPEN,
     EncodedQuestion,
     OpenAIServingDecisions,
+    _encode_all,
     QuestionView,
     default_labels,
     label_context,
@@ -32,6 +42,7 @@ from sglang.srt.entrypoints.systemone.joint_schema import (
     joint_schema_options,
 )
 from sglang.srt.entrypoints.systemone.kev import encode_kev
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.entrypoints.systemone.protocol import (
     NemotronDecisionRequest,
     SystemOneChoiceAnswer,
@@ -54,6 +65,23 @@ from sglang.srt.multimodal.media_io import (
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.utils.json_response import ORJSONResponse
 
+# Logprobs the scheduler returns for each branch read (jev_engine), as chat JEV asks.
+_BRANCH_TOPK = 400
+
+class _Encodes(list):
+    """Each question's encode as a job: run in order when iterated, or together on threads.
+
+    Tokenizing re-reads the whole state for every question, and the Rust tokenizer releases
+    the GIL while it works, so threads run the questions' encodes at once."""
+
+    def __iter__(self):
+        for job in super().__iter__():
+            yield job()
+
+    def jobs(self):
+        return list(super().__iter__())
+
+
 # Beyond A to Z, every option gets a two-letter label, in this fixed order.
 _PAIR_LABELS = [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
 
@@ -69,6 +97,70 @@ _MUTABLE_SOURCES = ("http://", "https://", "file://", "/")
 # Base64 characters decoded to size an inline image, 48 KiB of image data.
 # Arbitrary; an image whose header runs longer is decoded in full.
 _INLINE_HEADER_CHARS = 1 << 16
+
+
+class _Joint(msgspec.Struct, frozen=True):
+    """The one-prompt layout: every question numbered, answered as 'k: <label>' lines."""
+
+    prompt_ids: List[int]
+    # Text and ids of each '\nk:' piece, '1:' first, with the space when labels go without one
+    piece_texts: List[str]
+    pieces: List[List[int]]
+    # Per question, the label text as written after its piece and its single token id
+    labels: List[List[str]]
+    label_ids: List[List[int]]
+    # Draft label index of each question before the first pass: no, A, 0
+    first_draft: List[int]
+
+
+def _render_joint(text: str, views: List[QuestionView], labels: List[List[str]]) -> str:
+    """User message of the one-prompt layout. All yes/no keeps the wording jev r11 was measured with."""
+    noul_only = all(view.kind == "yes_no" for view in views)
+    lines = []
+    for i, (view, question_labels) in enumerate(zip(views, labels), start=1):
+        question = render_text(view.question)
+        if view.kind == "yes_no":
+            yes, no = (render_text(detail) for detail in view.details)
+            criteria = "; ".join(
+                f"{label}: {detail}" for label, detail in (("yes", yes), ("no", no)) if detail
+            )
+            line = f"{i}. {question}"
+            lines.append(f"{line} ({criteria})" if criteria else line)
+            continue
+        lines.append(f"{i}. {question}".rstrip())
+        for label, name, detail in zip(question_labels, view.names, view.details):
+            detail = render_text(detail)
+            if view.kind == "choice":
+                lines.append(f"   {label}: {name} - {detail}" if detail else f"   {label}: {name}")
+            else:
+                lines.append(f"   {label}: {detail}")
+    if noul_only:
+        head = "For each numbered statement below, answer yes if it is true and no if it is false."
+        tail = "Answer with one line per statement: the number, a colon, then yes or no."
+    else:
+        head = "Answer every numbered question below."
+        tail = (
+            "Answer with one line per question: the number, a colon, then yes or no, "
+            "the letter of one option, or the number of one level."
+        )
+    return "\n".join([text, "", head, *lines, tail])
+
+
+def _answer_ids(layout: _Joint, draft: List[int]) -> Tuple[List[int], List[int]]:
+    """Answer line ids for a draft and the offset of each answer token in them."""
+    ids, cuts = [], []
+    for piece, label_ids, choice in zip(layout.pieces, layout.label_ids, draft):
+        ids += piece
+        cuts.append(len(ids))
+        ids.append(label_ids[choice])
+    return ids, cuts
+
+
+def _answer_text(layout: _Joint, draft: List[int]) -> str:
+    return "".join(
+        piece + labels[choice]
+        for piece, labels, choice in zip(layout.piece_texts, layout.labels, draft)
+    )
 
 
 class SystemOneServing(OpenAIServingDecisions):
@@ -101,8 +193,14 @@ class SystemOneServing(OpenAIServingDecisions):
                 return "This model reads the full prompt; compaction is not supported."
         return (
             self._validate_server(request.model)
-            or self._validate_images(request.images)
+            or self._validate_images(request.images or request.assets)
             or self._validate_reasoning(request.chat_template_kwargs)
+            or (
+                "assets need a chat model, a decision checkpoint keeps its trained "
+                "prompt; send images instead"
+                if request.assets and self.decision_config is not None
+                else None
+            )
         )
 
     def _validate_joint_schema_request(
@@ -141,13 +239,16 @@ class SystemOneServing(OpenAIServingDecisions):
             return self._joint_schema_request(request, views), (request, views)
         if self.pointer_head is not None:
             return self._pointer_request(request, views), (request, views)
+        # Answers echo the references, so only the prompt sees the marked copy.
+        marked, assets = _bind_assets(request)
+        marked_views = [_view(question) for question in marked.questions.values()]
         encode = (
             self._encoded_systemone_questions
             if self.decision_config is None
             else self._encoded_decider_questions
         )
-        # Lazy, so the async handler can yield to other requests between questions.
-        return encode(request, views), (request, views)
+        # Lazy, so the handler can encode on threads or let other requests run between questions.
+        return encode(marked, marked_views, assets), (request, views)
 
     def _joint_schema_request(
         self, request: SystemOneRequest, views: List[QuestionView]
@@ -323,8 +424,11 @@ class SystemOneServing(OpenAIServingDecisions):
         )
 
     def _encoded_systemone_questions(
-        self, request: SystemOneRequest, views: List[QuestionView]
-    ) -> Iterator[EncodedQuestion]:
+        self,
+        request: SystemOneRequest,
+        views: List[QuestionView],
+        assets: List[ChatCompletionMessageContentImageURL],
+    ) -> _Encodes:
         """Prompt and label ids for each question, in request order."""
         if self.question_encoder is not None:
             for question_id, view in zip(request.questions, views):
@@ -335,15 +439,15 @@ class SystemOneServing(OpenAIServingDecisions):
                         raise ValueError(
                             f"question {question_id!r}: {error}"
                         ) from error
-            yield from self.question_encoder.encode_questions(
+            return self.question_encoder.encode_questions(
                 request.state,
                 request.questions,
                 self._chat_template_kwargs(request.chat_template_kwargs),
             )
-            return
         text = render_text(request.state)
         chat_template_kwargs = self._chat_template_kwargs(request.chat_template_kwargs)
         pair_labels = None
+        encodes = _Encodes()
         for question_id, view in zip(request.questions, views):
             try:
                 labels = default_labels(view)
@@ -359,18 +463,34 @@ class SystemOneServing(OpenAIServingDecisions):
                     labels = pair_labels[: len(view.names)]
                 if view.kind == "score":
                     _check_legend(question_id, view)
-                encoded = self._encode_question(
+            except ValueError as e:
+                raise ValueError(f"question {question_id!r}: {e}") from e
+            encodes.append(
+                self._encode_job(
+                    question_id,
                     content=render_question(text=text, view=view, labels=labels),
                     labels=labels,
                     chat_template_kwargs=chat_template_kwargs,
                     images=request.images,
+                    assets=assets,
                 )
+            )
+        return encodes
+
+    def _encode_job(self, question_id: str, **kwargs):
+        def job() -> EncodedQuestion:
+            try:
+                return self._encode_question(**kwargs)
             except ValueError as e:
                 raise ValueError(f"question {question_id!r}: {e}") from e
-            yield encoded
+
+        return job
 
     def _encoded_decider_questions(
-        self, request: SystemOneRequest, views: List[QuestionView]
+        self,
+        request: SystemOneRequest,
+        views: List[QuestionView],
+        assets: List[ChatCompletionMessageContentImageURL],
     ) -> Iterator[EncodedQuestion]:
         """Prompt and code ids for each question, as the decision checkpoint was trained."""
         codes = self.decision_config["codes"]
@@ -432,6 +552,158 @@ class SystemOneServing(OpenAIServingDecisions):
         # Each final prompt is still checked as a whole in _encode_question.
         return labels
 
+    def _joint(
+        self, request: SystemOneRequest, views: List[QuestionView]
+    ) -> Optional[_Joint]:
+        """The one-prompt layout, or None to score each question on its own.
+
+        Port of jev r11, generalized from yes/no: one prompt lists every question and the
+        answers are read at each 'k:' of prefilled answer lines. Questions see each other.
+        """
+        # Opt-in only: answers here depend on the other questions, which System One rules out.
+        # Images expand inside the prompt; checkpoints keep their trained prompt.
+        if (
+            request.x_scoring not in ("joint", "spine", "sequential")
+            or self.decision_config is not None
+            or request.images
+            or request.assets
+        ):
+            return None
+        tokenizer = self.tokenizer_manager.tokenizer
+        encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
+        names, piece_texts, labels, label_ids, first_draft = [], [], [], [], []
+        for k, (question_id, view) in enumerate(zip(request.questions, views)):
+            if view.kind == "score":
+                _check_legend(question_id, view)
+            question_names = default_labels(view)
+            # Two-letter labels past Z are not single tokens.
+            if view.kind == "choice" and len(view.names) > len(question_names):
+                return None
+            piece = ("\n" if k else "") + f"{k + 1}:"
+            # ' yes' and ' A' are one token in most tokenizers; digits often split off
+            # their space, so those keep the space in the piece.
+            for space_in_label in (True, False):
+                texts = [(" " if space_in_label else "") + n for n in question_names]
+                ids = [encode(text) for text in texts]
+                if all(len(i) == 1 for i in ids) and len({i[0] for i in ids}) == len(ids):
+                    break
+            else:
+                return None
+            piece_texts.append(piece if space_in_label else piece + " ")
+            labels.append(texts)
+            label_ids.append([i[0] for i in ids])
+            names.append(question_names)
+            # The guard draft: every yes/no answer no, as jev r11 prefills.
+            first_draft.append(question_names.index("no") if view.kind == "yes_no" else 0)
+        if request.x_scoring == "spine" and any(view.kind != "yes_no" for view in views):
+            return None
+        prompt_ids, _, _ = self._encode_question(
+            content=_render_joint(render_text(request.state), views, names),
+            labels=names[0],
+            chat_template_kwargs=self._chat_template_kwargs(request.chat_template_kwargs),
+            images=[],
+        )
+        layout = _Joint(
+            prompt_ids=prompt_ids,
+            piece_texts=piece_texts,
+            pieces=[encode(piece) for piece in piece_texts],
+            labels=labels,
+            label_ids=label_ids,
+            first_draft=first_draft,
+        )
+        answer_ids, _ = _answer_ids(layout, first_draft)
+        context_len = self.tokenizer_manager.context_len
+        if len(prompt_ids) + len(answer_ids) >= context_len:
+            raise ValueError(
+                f"the prompt and answer lines have {len(prompt_ids) + len(answer_ids)} "
+                f"tokens, which does not fit the context length of {context_len} tokens"
+            )
+        return layout
+
+    async def _answer_joint(
+        self,
+        layout: _Joint,
+        request: SystemOneRequest,
+        views: List[QuestionView],
+        raw_request: Request,
+    ) -> Optional[ORJSONResponse]:
+        """Answer every question from the one-prompt layout, or None to score each on its own.
+
+        A pass reads every answer position given the drafted answers before it. Answers up to
+        the first one that differs from its draft read the same text the model would have
+        written, so they are kept; the rest are drafted again with this pass's reads. Each pass
+        keeps at least one more answer, so at most one pass per question: one pass when every
+        draft holds, which for yes/no guards is every answer no. The answers equal answering
+        the questions in order, each after the model's own earlier answers.
+        """
+        tokenizer = self.tokenizer_manager.tokenizer
+        union = sorted({i for ids in layout.label_ids for i in ids})
+        draft = list(layout.first_draft)
+        kept: List[List[float]] = []
+        passes = prompt_tokens = 0
+        while len(kept) < len(views):
+            answer_ids, cuts = _answer_ids(layout, draft)
+            # Pieces encoded alone must be the text encoded whole, or reads sit elsewhere.
+            if tokenizer.encode(_answer_text(layout, draft), add_special_tokens=False) != answer_ids:
+                return None
+            generated = await self.tokenizer_manager.generate_request(
+                GenerateReqInput(
+                    input_ids=layout.prompt_ids + answer_ids,
+                    sampling_params={"max_new_tokens": 0},
+                    return_logprob=True,
+                    logprob_start_len=len(layout.prompt_ids),
+                    token_ids_logprob=union,
+                ),
+                raw_request,
+            ).__anext__()
+            meta = generated["meta_info"]
+            rows = meta["input_token_ids_logprobs"]
+            if len(rows) != len(answer_ids):
+                return None
+            passes += 1
+            prompt_tokens = prompt_tokens or meta["prompt_tokens"]
+            first_open = len(kept)
+            reads = []
+            for k in range(first_open, len(views)):
+                logprobs = {token: value for value, token, *_ in rows[cuts[k]]}
+                reads.append([math.exp(logprobs[i]) for i in layout.label_ids[k]])
+            if request.x_scoring == "spine":
+                # The unverified jev r11 read, kept to compare against.
+                kept += reads
+                break
+            if request.x_scoring == "sequential":
+                # The reference the verify loop must equal: one answer per pass.
+                reads = reads[:1]
+            best = [read.index(max(read)) for read in reads]
+            for offset, read in enumerate(reads):
+                kept.append(read)
+                if best[offset] != draft[first_open + offset]:
+                    # Later reads followed a wrong draft: redraft them with what they read.
+                    draft[first_open + offset : first_open + len(reads)] = best[offset:]
+                    break
+        return self._joint_response(request, views, kept, prompt_tokens, passes)
+
+    def _joint_response(self, request, views, kept, prompt_tokens, passes):
+        answers = {}
+        for question_id, view, read in zip(request.questions, views, kept):
+            mass = math.fsum(read)
+            if not mass > 0:
+                return None
+            answers[question_id] = _answer(
+                view=view,
+                probabilities=[p / mass for p in read],
+                mass=mass,
+                question_id=question_id,
+            )
+        response = SystemOneResponse(
+            model=self.tokenizer_manager.served_model_name,
+            answers=answers,
+            usage=SystemOneUsage(input_tokens=prompt_tokens),
+        )
+        return ORJSONResponse(
+            content=response.model_dump(), headers={"x-scoring-passes": str(passes)}
+        )
+
     async def _handle_non_streaming_request(
         self,
         adapted_request: Iterator[EncodedQuestion],
@@ -447,42 +719,84 @@ class SystemOneServing(OpenAIServingDecisions):
             return await self._answer_pointer(
                 adapted_request, request, views, raw_request
             )
-        adapter = (
-            self._resolve_lora_path(request.model, None)
-            if self.question_encoder is not None
-            else None
+        layout = self._joint(request, views)
+        if layout is not None:
+            answered = await self._answer_joint(
+                layout=layout, request=request, views=views, raw_request=raw_request
+            )
+            if answered is not None:
+                return answered
+        temperature = (
+            1.0 if self.decision_config is None else self.decision_config["temperature"]
         )
-        _, _, result = await self._score(
-            adapted_request=adapted_request,
-            raw_request=raw_request,
-            read_kwargs=request.read_kwargs,
-            temperature=(
-                1.0
-                if self.decision_config is None
-                else self.decision_config["temperature"]
-            ),
-            lora_path=adapter,
-        )
+        token_logprobs, path, warm = None, "per_question", False
+        if self.question_encoder is not None:
+            # Nemotron decision checkpoints score through upstream's packed encoder.
+            _, _, result = await self._score(
+                adapted_request=adapted_request,
+                raw_request=raw_request,
+                read_kwargs=request.read_kwargs,
+                temperature=temperature,
+                lora_path=self._resolve_lora_path(request.model, None),
+            )
+        else:
+            if isinstance(adapted_request, _Encodes):
+                encoded = await asyncio.gather(
+                    *(asyncio.to_thread(job) for job in adapted_request.jobs())
+                )
+                prompts, label_token_ids, image_data = (list(x) for x in zip(*encoded))
+            else:
+                prompts, label_token_ids, image_data = await _encode_all(adapted_request)
+            if (
+                request.x_scoring is None
+                and self.decision_config is None
+                and len(prompts) > 1
+                and not any(image_data)
+            ):
+                token_logprobs, warm = await self._score_branches(
+                    prompts, label_token_ids, raw_request
+                )
+            if token_logprobs is None:
+                # The branch request already put the shared prefix in the radix cache.
+                score = self._score_batch if warm else self._score_first_then_rest
+                result = await score(
+                    prompts=prompts,
+                    label_token_ids=label_token_ids,
+                    image_data=image_data,
+                    raw_request=raw_request,
+                    temperature=temperature,
+                )
+        if token_logprobs is not None:
+            path = "branches"
+            # As the scoring mixin turns label logprobs into scores.
+            scores = [
+                torch.softmax(torch.tensor(lp, dtype=torch.float64) / temperature, dim=0).tolist()
+                for lp in token_logprobs
+            ]
+            prompt_tokens = sum(map(len, prompts))
+        else:
+            scores, token_logprobs = result.scores, result.token_logprobs
+            prompt_tokens = result.prompt_tokens
         answers = {}
         for i, question_id in enumerate(request.questions):
-            probabilities = result.scores[i]
+            probabilities = scores[i]
             if self.question_encoder is not None:
                 probabilities = self.question_encoder.calibrate(
                     request.questions[question_id].type,
                     probabilities,
-                    result.token_logprobs[i],
+                    token_logprobs[i],
                 )
             answers[question_id] = _answer(
                 view=views[i],
                 probabilities=probabilities,
-                mass=label_mass(result.token_logprobs[i]),
+                mass=label_mass(token_logprobs[i]),
                 question_id=question_id,
             )
         response = SystemOneResponse(
             # The served model answered, whatever name the request used.
             model=self.tokenizer_manager.served_model_name,
             answers=answers,
-            usage=SystemOneUsage(input_tokens=result.prompt_tokens),
+            usage=SystemOneUsage(input_tokens=prompt_tokens),
         )
         # A decision checkpoint's readout has no full-vocabulary distribution.
         exclude = (
@@ -490,7 +804,150 @@ class SystemOneServing(OpenAIServingDecisions):
             if self.decision_config is None
             else {"answers": {"__all__": {"x_label_mass"}}}
         )
-        return ORJSONResponse(content=response.model_dump(exclude=exclude))
+        return ORJSONResponse(
+            content=response.model_dump(exclude=exclude), headers={"x-scoring-path": path}
+        )
+
+    async def _score_branches(
+        self,
+        prompts: List[List[int]],
+        label_token_ids: List[List[int]],
+        raw_request: Request,
+    ) -> Tuple[Optional[List[List[float]]], bool]:
+        """Label logprobs of every question from one forward pass, or None to score them in turn,
+        and whether the shared prefix went to the scheduler (it is then in the radix cache).
+
+        The per-question prompts share the template and the state. The scheduler (jev_engine, as
+        chat JEV uses it) prefills that prefix once and runs the rest of each prompt as a branch on
+        its KV in the same pass. A branch computes exactly its own prompt, so each answer is the
+        answer that question gets alone, as System One requires."""
+        # A noncausal model's prefix attends to each question's tokens too, so a shared prefix
+        # computed alone is not the per-question prefix (sgl_noncausal sets SGL_NONCAUSAL=1).
+        if os.environ.get("SGL_NONCAUSAL") == "1":
+            return None, False
+        first = prompts[0]
+        common = min(len(p) for p in prompts)
+        for prompt in prompts[1:]:
+            common = next((i for i in range(common) if prompt[i] != first[i]), common)
+        # Every branch needs a token of its own to read at.
+        if common == 0 or any(len(p) <= common for p in prompts):
+            return None, False
+        generated = await self.tokenizer_manager.generate_request(
+            GenerateReqInput(
+                input_ids=first[:common],
+                sampling_params={
+                    "max_new_tokens": 1,
+                    "temperature": 0,
+                    "custom_params": {
+                        "jev_suffixes": [p[common:] for p in prompts],
+                        "jev_topk": _BRANCH_TOPK,
+                    },
+                },
+            ),
+            raw_request,
+        ).__anext__()
+        # No branches when the scheduler had no room or cannot branch this model.
+        reads = (generated["meta_info"].get("jev_nhanh") or [None])[0]
+        if not reads or len(reads) != len(prompts) or any(read is None for read in reads):
+            return None, True
+        token_logprobs = []
+        for (values, ids), labels in zip(reads, label_token_ids):
+            top = dict(zip(ids, values))
+            # A label outside the top logprobs has no exact value; scoring in turn has it.
+            if any(label not in top for label in labels):
+                return None, True
+            token_logprobs.append([top[label] for label in labels])
+        return token_logprobs, True
+
+
+# MIME subtype of each accepted asset format.
+_ASSET_MIME = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg"}
+
+
+def _asset_image(reference: str, asset) -> ChatCompletionMessageContentImageURL:
+    if not reference.strip() or len(reference.encode()) > 1024:
+        raise ValueError(
+            f"asset reference {reference[:64]!r} must be 1 to 1024 bytes, not blank"
+        )
+    if asset.part is not None:
+        raise ValueError(
+            f"asset {reference!r} names a multipart part, which this server does "
+            "not read; send data_base64 instead"
+        )
+    if asset.data_base64 is None:
+        raise ValueError(f"asset {reference!r} needs data_base64")
+    mime = _ASSET_MIME.get(asset.format)
+    if mime is None:
+        raise ValueError(f"asset {reference!r} format must be png, jpg, or jpeg")
+    try:
+        # validate=True refuses whitespace, a data: prefix, and other non-alphabet text.
+        valid = bool(base64.b64decode(asset.data_base64, validate=True))
+    except binascii.Error:
+        valid = False
+    if not valid:
+        raise ValueError(f"asset {reference!r} data_base64 is not standard base64")
+    # A full data URL, since bare base64 can be read as a file path.
+    return ChatCompletionMessageContentImageURL(
+        url=f"data:image/{mime};base64,{asset.data_base64}"
+    )
+
+
+def _bind_assets(
+    request: SystemOneRequest,
+) -> Tuple[SystemOneRequest, List[ChatCompletionMessageContentImageURL]]:
+    """A copy of the request with each asset reference replaced by its mark, and
+    the asset images in mark order.
+
+    References match as text inside string values, never inside object keys. A
+    string that is exactly a reference matches first, then longer references
+    before shorter ones, left to right without overlap. Every use is another copy
+    of the image."""
+    if not request.assets:
+        return request, []
+    references = list(request.assets)
+    if sum(len(reference.encode()) for reference in references) > 65536:
+        raise ValueError("asset references must total at most 65536 bytes")
+    images = [_asset_image(r, request.assets[r]) for r in references]
+    marks = {r: f"{ASSET_OPEN}{i}{ASSET_CLOSE}" for i, r in enumerate(references)}
+    pattern = re.compile(
+        "|".join(map(re.escape, sorted(references, key=len, reverse=True)))
+    )
+    used = set()
+
+    def use(reference: str) -> str:
+        used.add(reference)
+        return marks[reference]
+
+    def mark(value: Any) -> Any:
+        if isinstance(value, str):
+            if ASSET_OPEN in value or ASSET_CLOSE in value:
+                raise ValueError("text must not contain U+E000 or U+E001")
+            if value in marks:
+                return use(value)
+            return pattern.sub(lambda m: use(m.group()), value)
+        if isinstance(value, dict):
+            return {key: mark(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [mark(item) for item in value]
+        return value
+
+    questions = {}
+    for question_id, question in request.questions.items():
+        fields = question.model_dump(exclude_unset=True)
+        for name in ("instructions", "criteria"):
+            if name in fields:
+                fields[name] = mark(fields[name])
+        questions[question_id] = type(question).model_validate(fields)
+    marked = request.model_copy(
+        update={"state": mark(request.state), "questions": questions}
+    )
+    unused = [r for r in references if r not in used]
+    if unused:
+        raise ValueError(
+            f"asset {unused[0]!r} is not referenced in the state, instructions, "
+            "or criteria"
+        )
+    return marked, images
 
 
 def _view(question: SystemOneQuestion) -> QuestionView:

@@ -419,15 +419,17 @@ def smid(*, loc=None, ip=None) -> Int32:
 def fmax(
     a: float | Float32, b: float | Float32, c: float | Float32 | None = None, *, loc=None, ip=None
 ) -> Float32:
-    return Float32(
-        nvvm.fmax(
-            Float32(a).ir_value(loc=loc, ip=ip),
-            Float32(b).ir_value(loc=loc, ip=ip),
-            c=Float32(c).ir_value(loc=loc, ip=ip) if c is not None else None,
-            loc=loc,
-            ip=ip,
-        )
-    )
+    # Pick the nvvm.fmax signature by what the installed cutlass DSL actually
+    # accepts (old API wants the result type first), not by CUDA version:
+    # cu12.9 images ship a DSL whose fmax already uses the new signature.
+    ir_c = Float32(c).ir_value(loc=loc, ip=ip) if c is not None else None
+    ir_a = Float32(a).ir_value(loc=loc, ip=ip)
+    ir_b = Float32(b).ir_value(loc=loc, ip=ip)
+    try:
+        return Float32(nvvm.fmax(ir_a, ir_b, c=ir_c, loc=loc, ip=ip))
+    except TypeError:
+        # Older DSL API: explicit result type as first positional argument.
+        return Float32(nvvm.fmax(T.f32(), ir_a, ir_b, c=ir_c, loc=loc, ip=ip))
 
 
 @cute.jit

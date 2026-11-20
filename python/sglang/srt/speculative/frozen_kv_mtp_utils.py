@@ -48,13 +48,11 @@ def frozen_kv_target_view(
         )
     saved_spec_info = forward_batch.spec_info
     forward_batch.spec_info = None
-    saved_backend_pool = draft_attn_backend.token_to_kv_pool
-    draft_attn_backend.token_to_kv_pool = kv_context.target_token_to_kv_pool
     try:
-        yield
+        with _target_pool(draft_attn_backend, kv_context.target_token_to_kv_pool):
+            yield
     finally:
         forward_batch.spec_info = saved_spec_info
-        draft_attn_backend.token_to_kv_pool = saved_backend_pool
 
 
 @contextmanager
@@ -76,12 +74,35 @@ def target_kv_pool_view(
             "Frozen-KV MTP target KV pool view called before the model was bound; "
             "bind the frozen KV context first."
         )
-    saved_backend_pool = draft_attn_backend.token_to_kv_pool
-    draft_attn_backend.token_to_kv_pool = kv_context.target_token_to_kv_pool
+    with _target_pool(draft_attn_backend, kv_context.target_token_to_kv_pool):
+        yield
+
+
+def _backend_tree(backend):
+    # HybridAttnBackend (--prefill/--decode-attention-backend tach rieng) boc hai
+    # backend con, moi cai tu giu token_to_kv_pool. Chi doi lop vo thi backend con
+    # van doc pool cua drafter (4 lop) -> IndexError k_buffer o lop 58/59 (09/10).
+    seen, stack = [], [backend]
+    while stack:
+        b = stack.pop()
+        if b is None or any(b is s for s in seen):
+            continue
+        seen.append(b)
+        stack += [getattr(b, n, None) for n in ("prefill_backend", "decode_backend", "swa_backend", "full_backend")]
+    return seen
+
+
+@contextmanager
+def _target_pool(draft_attn_backend, pool):
+    backends = _backend_tree(draft_attn_backend)
+    saved = [b.token_to_kv_pool for b in backends]
+    for b in backends:
+        b.token_to_kv_pool = pool
     try:
         yield
     finally:
-        draft_attn_backend.token_to_kv_pool = saved_backend_pool
+        for b, p in zip(backends, saved):
+            b.token_to_kv_pool = p
 
 
 def set_frozen_kv_positions(forward_batch: ForwardBatch, topk: int) -> None:

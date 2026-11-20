@@ -13,6 +13,7 @@ from sglang.srt.constants import ROUTING_KEY_HEADER
 from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
 from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+from sglang.srt.entrypoints.openai import admission as _admission
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability, get_serving, get_spec
 from sglang.srt.server_args import ServerArgs
@@ -86,6 +87,10 @@ class OpenAIServingBase(ABC):
         name even when it contains colons (e.g. an object-storage URI).
         """
         if ":" not in model:
+            # vLLM compat: model = ten adapter da nap -> dung adapter do, khong lang le chay base
+            cache = getattr(self.tokenizer_manager, "lora_ref_cache", None)
+            if cache and model in cache:
+                return model, model
             return model, None
 
         served_model_name = self.tokenizer_manager.served_model_name
@@ -149,15 +154,26 @@ class OpenAIServingBase(ABC):
                 # Only set timing fields if adapted_request supports them
                 adapted_request.received_time = received_time
 
+            # Admission control (SGLANG_ADMISSION_MODE, default off)
+            if _admission.MODE != "off" and isinstance(
+                adapted_request, GenerateReqInput
+            ):
+                rejected = _admission.check(self, adapted_request)
+                if rejected is not None:
+                    return rejected
+
             # Note(Xinyuan): raw_request below is only used for detecting the connection of the client
             if hasattr(request, "stream") and request.stream:
                 return await self._handle_streaming_request(
                     adapted_request, processed_request, raw_request
                 )
             else:
-                return await self._handle_non_streaming_request(
+                resp = await self._handle_non_streaming_request(
                     adapted_request, processed_request, raw_request
                 )
+                if _admission.MODE != "off":
+                    _admission.finish(adapted_request)
+                return resp
         except HTTPException as e:
             return self.create_error_response(
                 message=e.detail, err_type=str(e.status_code), status_code=e.status_code

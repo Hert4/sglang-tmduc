@@ -43,6 +43,9 @@ from sglang.srt.configs.qwen3_5 import (
 )
 
 # Distributed
+# >>> specprefill
+from sglang.srt.layers import specprefill_score as _specprefill_score
+# <<< specprefill
 from sglang.srt.distributed import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -1692,6 +1695,12 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         )
 
         attn_output = self.attn(q, k, v, forward_batch)
+        # >>> specprefill
+        if _specprefill_score.ENABLED:
+            _specprefill_score.capture(self.attn.layer_id, self.config, q, k, forward_batch,
+                                       self.num_heads, self.num_kv_heads, self.head_dim, self.scaling,
+                                       getattr(self.attn, "k_scale_float", None))
+        # <<< specprefill
 
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):

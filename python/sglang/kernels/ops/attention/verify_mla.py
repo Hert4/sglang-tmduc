@@ -31,6 +31,11 @@ _BLOCK_CONFIG = {
     256: (4, 64, 8),  # Qwen3.5 TP2 / TP4 / TP8
     576: (4, 64, 8),  # K3 MLA (kv_lora_rank 512 + qk_rope 64)
     64: (4, 256, 4),  # K3 GQA (dspark draft attention)
+    512: (
+        int(__import__("os").environ.get("SGLANG_SHARED_KV_BH", "4")),
+        int(__import__("os").environ.get("SGLANG_SHARED_KV_BN", "64")),
+        8,
+    ),  # Gemma4 lop full (32 q / 4 kv head)
 }
 
 

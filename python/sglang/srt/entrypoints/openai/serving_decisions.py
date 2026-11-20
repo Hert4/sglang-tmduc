@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import string
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
@@ -30,6 +31,7 @@ from sglang.srt.entrypoints.openai.serving_base import (
 from sglang.srt.entrypoints.openai.serving_chat import _CHAT_TEMPLATE_CLIENT_ERRORS
 from sglang.srt.entrypoints.systemone.nemotron_decision import create_decision_encoder
 from sglang.srt.multimodal.media_io import ImageData
+from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import get_exec
@@ -84,8 +86,10 @@ class OpenAIServingDecisions(OpenAIServingBase):
         self.template_manager = chat_serving.template_manager
         self.default_chat_template_kwargs = chat_serving.default_chat_template_kwargs
         self.chat_encoding_spec = chat_serving.chat_encoding_spec
-        self.prompt_text_is_lossy = chat_serving._prompt_text_round_trip_is_lossy
-        self.decision_config = self.tokenizer_manager.model_config.decision_config
+        # port 17/08: base chua co probe nay; Gemma/Qwen khong lossy
+        self.prompt_text_is_lossy = getattr(chat_serving, "_prompt_text_round_trip_is_lossy", False)
+        # port 17/08: base chua co checkpoint quyet dinh (pplx-decider, model_config) -> luon None
+        self.decision_config = getattr(self.tokenizer_manager.model_config, "decision_config", None)
         self.joint_head_config = self.tokenizer_manager.model_config.joint_head_config
         self.pointer_head = self.tokenizer_manager.model_config.pointer_head
         tokenizer = self.tokenizer_manager.tokenizer
@@ -322,11 +326,15 @@ class OpenAIServingDecisions(OpenAIServingBase):
         chat_template_kwargs: Dict[str, Any],
         images: List[ChatCompletionMessageContentImageURL],
         system: Optional[str] = None,
+        assets: List[ChatCompletionMessageContentImageURL] = (),
     ) -> EncodedQuestion:
+        """``images`` go ahead of the text, ``assets`` where content holds their marks."""
         tokenizer = self.tokenizer_manager.tokenizer
         image_data = []
         message_content = content
-        if images:
+        parts = _content_parts(content, assets)
+        image_count = len(images) + sum(part["type"] == "image_url" for part in parts)
+        if image_count:
             message = process_content_for_template_format(
                 {
                     "role": "user",
@@ -335,7 +343,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
                             {"type": "image_url", "image_url": image.model_dump()}
                             for image in images
                         ),
-                        {"type": "text", "text": content},
+                        *parts,
                     ],
                 },
                 self.template_manager.jinja_template_content_format,
@@ -348,7 +356,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
         prompt = self._apply_chat_template(
             message_content, chat_template_kwargs, system
         )
-        if images:
+        if image_count:
             # Image marker metadata is an optional native processor capability.
             tokens = getattr(self.tokenizer_manager.mm_processor, "mm_tokens", None)
             if tokens is None or tokens.image_token_regex is None:
@@ -358,7 +366,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
                     "the input and questions must not contain multimodal marker "
                     "text when images are attached"
                 )
-            if sum(1 for _ in tokens.image_token_regex.finditer(prompt)) != len(images):
+            if sum(1 for _ in tokens.image_token_regex.finditer(prompt)) != image_count:
                 raise ValueError(
                     "the chat template must preserve one complete marker per image"
                 )
@@ -454,16 +462,15 @@ class OpenAIServingDecisions(OpenAIServingBase):
         lora_path: Optional[str] = None,
         read_kwargs: Optional[Dict[str, Any]] = None,
     ):
+        """Encode every question, then score them with the shared input prefilled once."""
         prompts, label_token_ids, image_data = await _encode_all(adapted_request)
         if self.question_encoder is None:
-            result = await self.tokenizer_manager.score_prompts(
+            result = await self._score_first_then_rest(
                 prompts=prompts,
                 label_token_ids=label_token_ids,
-                apply_softmax=True,
-                request=raw_request,
+                image_data=image_data,
+                raw_request=raw_request,
                 temperature=temperature,
-                return_token_logprobs=True,
-                image_data=image_data if any(image_data) else None,
             )
         else:
             result = await self.question_encoder.score(
@@ -476,6 +483,64 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 lora_path=lora_path,
             )
         return prompts, label_token_ids, result
+
+    async def _score_first_then_rest(
+        self,
+        prompts: List[List[int]],
+        label_token_ids: List[List[int]],
+        image_data: List[List[ImageData]],
+        raw_request: Request,
+        temperature: float,
+    ) -> ScoreResult:
+        """Score the first question alone, then the rest in one batch.
+
+        Every question repeats the whole input as its prefix. Sent together they all
+        reach the scheduler before any is cached, so each prefills the input again
+        (measured 16/10: ~65 ms more per question on a 3.7K-token input). Scoring the
+        first one alone puts the input in the radix cache, so the rest only prefill
+        their own question text.
+        """
+        # ponytail: costs one extra scheduler round on an already cached input;
+        # split branches inside the scheduler (jev_engine) if that round matters.
+        first = await self._score_batch(
+            prompts=prompts[:1],
+            label_token_ids=label_token_ids[:1],
+            image_data=image_data[:1],
+            raw_request=raw_request,
+            temperature=temperature,
+        )
+        if len(prompts) == 1:
+            return first
+        rest = await self._score_batch(
+            prompts=prompts[1:],
+            label_token_ids=label_token_ids[1:],
+            image_data=image_data[1:],
+            raw_request=raw_request,
+            temperature=temperature,
+        )
+        return ScoreResult(
+            scores=first.scores + rest.scores,
+            prompt_tokens=first.prompt_tokens + rest.prompt_tokens,
+            token_logprobs=first.token_logprobs + rest.token_logprobs,
+        )
+
+    async def _score_batch(
+        self,
+        prompts: List[List[int]],
+        label_token_ids: List[List[int]],
+        image_data: List[List[ImageData]],
+        raw_request: Request,
+        temperature: float,
+    ) -> ScoreResult:
+        return await self.tokenizer_manager.score_prompts(
+            prompts=prompts,
+            label_token_ids=label_token_ids,
+            apply_softmax=True,
+            request=raw_request,
+            temperature=temperature,
+            return_token_logprobs=True,
+            image_data=image_data if any(image_data) else None,
+        )
 
     async def _handle_non_streaming_request(
         self,
@@ -526,6 +591,28 @@ class OpenAIServingDecisions(OpenAIServingBase):
             ),
         )
         return ORJSONResponse(content=response.model_dump(exclude_none=True))
+
+
+# Stands in for an asset in text until the prompt is built. Private-use code points,
+# which json.dumps(ensure_ascii=False) keeps as they are.
+ASSET_OPEN, ASSET_CLOSE = "", ""
+_ASSET_MARK = re.compile(f"{ASSET_OPEN}(\\d+){ASSET_CLOSE}")
+
+
+def _content_parts(
+    content: str, assets: List[ChatCompletionMessageContentImageURL]
+) -> List[Dict[str, Any]]:
+    """Message parts of content, each asset mark replaced by that asset's image."""
+    parts = []
+    # With the capture group, odd pieces are asset indices.
+    for i, piece in enumerate(_ASSET_MARK.split(content) if assets else [content]):
+        if i % 2:
+            parts.append(
+                {"type": "image_url", "image_url": assets[int(piece)].model_dump()}
+            )
+        elif piece:
+            parts.append({"type": "text", "text": piece})
+    return parts
 
 
 def render_text(value: Optional[DecisionText]) -> str:

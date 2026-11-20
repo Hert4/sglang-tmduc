@@ -72,6 +72,7 @@ from sglang.srt.layers.logprob_processor import (
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
 )
+from sglang.srt.layers import probe_scorer
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -1334,6 +1335,16 @@ class LogitsProcessor(nn.Module):
             # NOTE: when hidden_states_before_norm is provided, we always
             # prefer to return it.
             hidden_states_to_store = hidden_states_to_store_before_norm
+
+        if hidden_states_to_store is not None and probe_scorer.BUF is not None:
+            # probe guard bat: kenh hidden states mang diem probe [token, so head] thay cho vector.
+            # LAST: lay dung cac dong pruned_states lay (token cuoi moi request), FULL: moi token.
+            diem = probe_scorer.BUF[: hidden_states.shape[0]]
+            if not logits_metadata.capture_hidden_mode.is_full():
+                diem = self._get_pruned_states(diem, None, None, logits_metadata)[0]
+                if sample_indices is not None:
+                    diem = diem[sample_indices]
+            hidden_states_to_store = diem.to(hidden_states_to_store.dtype)
 
         return hidden_states_to_store
 

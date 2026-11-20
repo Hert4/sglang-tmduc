@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import heapq
 import logging
+import math
 import sys
 from array import array
 from collections import defaultdict
@@ -93,6 +94,7 @@ from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
     split_node_hash_value,
 )
+from sglang.srt.runtime_context import get_exec, mamba_checkpoint_grid
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -500,6 +502,30 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self._family_slot_ids.setdefault(slot.family, slot_ids[slot.component])
         self._independent_windows = windows_stand_alone(params.tree_slots)
         self.is_eagle = params.is_eagle and TREE_STATE not in self._family_slot_ids
+        # Tail replay only means anything for a tree that carries recurrent state.
+        _mamba_exec = None
+        if TREE_STATE in self._family_slot_ids:
+            try:
+                _mamba_exec = get_exec().mamba
+            except ValueError:  # config not published: a tree built outside a server
+                pass
+        self.enable_mamba_tail_replay = bool(
+            _mamba_exec and _mamba_exec.enable_mamba_tail_replay
+        )
+        self.mamba_tail_replay_ratio = (
+            _mamba_exec.mamba_tail_replay_ratio if _mamba_exec else 0.0
+        )
+        self.mamba_tail_replay_min_tokens = (
+            _mamba_exec.mamba_tail_replay_min_tokens if _mamba_exec else 0
+        )
+        # A prefix boundary is also a checkpoint depth, and a checkpoint depth has to
+        # land on the grid the tree can name; cutting on `page_size` alone would put
+        # the boundary off-grid and the branching checkpoint would never be stored.
+        self.mamba_tail_replay_align = (
+            mamba_checkpoint_grid(params.page_size)
+            if self.enable_mamba_tail_replay
+            else params.page_size
+        )
         self.enable_hicache = False
         self.is_host_memory_buffer_only = False
         self.enable_storage = False
@@ -1051,6 +1077,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key_offset = 0
         child_key = key.child_key_at(key_offset, self.page_size)
         value: list[torch.Tensor] = []
+        # Parallel to `value`: the node each chunk came from, so tail replay can turn
+        # a token offset into the node that ends there.
+        matched_nodes: list[UnifiedTreeNode] = []
         best_match_node = node
         best_match_device_node = node
         best_match_device_value_len = 0
@@ -1098,11 +1127,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 node, action = self._split_node(child.key, child, prefix_len)
                 if not node.evicted:
                     value.append(node.component_data[BASE_COMPONENT_TYPE].value)
+                    matched_nodes.append(node)
                 _update_best_if_valid(node)
                 break
 
             if not child.evicted:
                 value.append(child.component_data[BASE_COMPONENT_TYPE].value)
+                matched_nodes.append(child)
             node = child
             _update_best_if_valid(node)
             key_offset += prefix_len
@@ -1112,6 +1143,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         return self._match_post_processor(
             params,
             value,
+            matched_nodes,
             best_match_node,
             best_match_device_node,
             best_match_device_value_len,
@@ -1187,10 +1219,59 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             key = key[prefix_len:]
         return matched_len, node.id, pinned_len
 
+    def _tail_replay_anchor(
+        self,
+        value: list[torch.Tensor],
+        matched_nodes: list[UnifiedTreeNode],
+        best_match_device_value_len: int,
+    ) -> Optional[tuple[UnifiedTreeNode, int, Optional[CacheAction | ComponentAction]]]:
+        """Pick the deepest reusable prefix boundary for Mamba tail replay.
+
+        A hybrid model can reuse full-attention KV at any token, but its linear-attention
+        state only exists where a checkpoint was stored, so a match is normally cut back
+        to the newest checkpoint and everything past it is prefilled again. Tail replay
+        moves the cut forward instead: reuse the KV up to ``P``, then let the request
+        rebuild the recurrent state by running the remaining tail from a zero state. The
+        anchor returned here has no cached state of its own, so the copy-on-write step
+        finds nothing to copy and the request starts from zero, which is the mechanism.
+
+        Returns ``(anchor node, prefix length in tokens, split action)``, or None to
+        keep the checkpoint-aligned match.
+        """
+        if not self.enable_mamba_tail_replay or self.enable_hicache:
+            return None
+        chunk_lens = [len(v) for v in value]
+        total = sum(chunk_lens)
+        covered = sum(chunk_lens[:best_match_device_value_len])
+        if total <= covered:
+            return None  # the newest checkpoint already covers the whole match
+
+        replayed = max(
+            math.ceil(self.mamba_tail_replay_ratio * total),
+            self.mamba_tail_replay_min_tokens,
+        )
+        align = self.mamba_tail_replay_align
+        prefix_len = ((total - replayed) // align) * align
+        if prefix_len <= covered:
+            return None  # replaying that much would reuse less than we already do
+
+        offset = 0
+        for node, chunk_len in zip(matched_nodes, chunk_lens):
+            if offset + chunk_len == prefix_len:
+                return node, prefix_len, None
+            if offset + chunk_len > prefix_len:
+                new_node, split_action = self._split_node(
+                    node.key, node, prefix_len - offset
+                )
+                return new_node, prefix_len, split_action
+            offset += chunk_len
+        return None
+
     def _match_post_processor(
         self,
         params: MatchPrefixParams,
         value: list[torch.Tensor],
+        matched_nodes: list[UnifiedTreeNode],
         best_match_node: UnifiedTreeNode,
         best_match_device_node: UnifiedTreeNode,
         best_match_device_value_len: int,
@@ -1198,6 +1279,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         action: Optional[CacheAction | ComponentAction],
         last_visited_node_id: Optional[NodeId],
     ) -> MatchResult:
+        device_prefix_len = sum(len(v) for v in value[:best_match_device_value_len])
+        tail_replay = self._tail_replay_anchor(
+            value, matched_nodes, best_match_device_value_len
+        )
+        if tail_replay is not None:
+            anchor, device_prefix_len, split_action = tail_replay
+            best_match_node = anchor
+            best_match_device_node = anchor
+            if action is None:
+                action = split_action
         node_update = best_match_node
         for comp in self.components:
             if comp.component_type == BASE_COMPONENT_TYPE:
@@ -1218,14 +1309,19 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             best_match_node if self.enable_hicache else best_match_device_node
         )
 
-        device_prefix_len = sum(len(v) for v in value[:best_match_device_value_len])
-        # The mamba state at best_match covers the whole prefix ending there.
-        # GPU Full pages in front of that checkpoint are device hits even when
-        # those nodes do not hold their own mamba value. The anchor still stops
-        # at the first evicted page, so backed-up pages stay a host hit.
-        covered = self._device_prefix_covered_by_match(best_match_node)
-        if covered is not None and covered[1] > device_prefix_len:
-            best_match_device_node, device_prefix_len = covered
+        # tmduc: a tail-replay anchor already set device_prefix_len past the newest
+        # checkpoint; recomputing it here would silently undo tail replay.
+        if tail_replay is None:
+            device_prefix_len = sum(
+                len(v) for v in value[:best_match_device_value_len]
+            )
+            # The mamba state at best_match covers the whole prefix ending there.
+            # GPU Full pages in front of that checkpoint are device hits even when
+            # those nodes do not hold their own mamba value. The anchor still stops
+            # at the first evicted page, so backed-up pages stay a host hit.
+            covered = self._device_prefix_covered_by_match(best_match_node)
+            if covered is not None and covered[1] > device_prefix_len:
+                best_match_device_node, device_prefix_len = covered
 
         result = MatchResult(
             device_prefix_len=device_prefix_len,

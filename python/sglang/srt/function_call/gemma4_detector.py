@@ -2,15 +2,16 @@ import json
 import logging
 import math
 import re
-from typing import List, Optional
+from typing import List, Literal, Optional, Union
 
-from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.function_call.gemma4_grammar import build_gemma4_tool_call_ebnf
 
 logger = logging.getLogger(__name__)
 
@@ -129,10 +130,53 @@ def _parse_gemma4_array(arr_str: str) -> list:
     return items
 
 
+_EBNF_ATOM = re.compile(r'"(?:[^"\\]|\\.)*"|\[(?:[^\]\\]|\\.)*\]')
+
+
+def _ebnf_lit(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _json_args_ebnf(prefix: str, schema: dict) -> tuple:
+    """EBNF for one tool's arguments as compact JSON (xgrammar, no free
+    whitespace), with every rule renamed under ``prefix`` so several tools
+    can share one grammar. Returns (root_rule_name, rules_text)."""
+    import xgrammar as xgr
+
+    text = str(xgr.Grammar.from_json_schema(json.dumps(schema), any_whitespace=False))
+    # No \" escape inside strings: when the model derails it "closes" a value
+    # with \" (still inside the JSON string) and runs to max_tokens. A plain
+    # '"' is the only way out; values use ' or curly quotes instead.
+    esc = '[\\"\\\\/bfnrt]'
+    assert esc in text, "xgrammar JSON escape rule changed"
+    text = text.replace(esc, '[\\\\/bfnrt]')
+    names = re.findall(r"^([A-Za-z_][A-Za-z0-9_]*) ::=", text, re.M)
+    pat = re.compile(r"\b(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")\b")
+    out, last = [], 0
+    for m in _EBNF_ATOM.finditer(text):  # rename outside string literals / char classes
+        out.append(pat.sub(lambda x: prefix + x.group(1), text[last : m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(pat.sub(lambda x: prefix + x.group(1), text[last:]))
+    return prefix + "root", "".join(out).strip()
+
+
 def _parse_gemma4_args(args_str: str) -> dict:
-    """Parse Gemma4's custom key:value format into a Python dict."""
+    """Parse Gemma4's custom key:value format into a Python dict.
+
+    Also accepts a plain JSON object body ("key": value, ...), which is what
+    tool_choice=required/named produces (see get_structural_tag)."""
+    if isinstance(args_str, dict):
+        return args_str
     if not args_str or not args_str.strip():
         return {}
+    if args_str.lstrip().startswith('"'):
+        try:
+            js = json.loads("{" + args_str + "}")
+            if isinstance(js, dict):
+                return js
+        except ValueError:
+            pass
 
     result: dict = {}
     i = 0
@@ -534,7 +578,63 @@ class Gemma4Detector(BaseFormatDetector):
         return StreamingParseResult(normal_text=text)
 
     def supports_structural_tag(self) -> bool:
-        return False
+        # True so that tool_choice=required/named uses the native parser on
+        # the output produced under get_structural_tag() below.
+        return True
 
     def structure_info(self) -> _GetInfoFunc:
+        # Legacy begin/JSON-schema/end tags cannot express Gemma4's
+        # key:<|"|>value<|"|> argument syntax; get_structural_tag() is used.
         raise NotImplementedError
+
+    def get_structural_tag(
+        self,
+        tools: Union[List[Tool], None] = None,
+        tool_choice: Union[ToolChoice, Literal["auto", "required"]] = "auto",
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+    ):
+        """xgrammar structural tag that constrains tool_choice=required/named
+        to Gemma4's native ``<|tool_call>call:name{k:<|"|>v<|"|>}<tool_call|>``
+        format (xgrammar dropped its builtin gemma_4 tag because of the
+        string delimiter). ``auto`` stays unconstrained. The builder never
+        raises: constructs it cannot express degrade to a generic value rule.
+        """
+        if tool_choice == "auto" or not tools:
+            return None
+        if isinstance(tool_choice, ToolChoice):
+            name = tool_choice.function.name
+            chosen = [t for t in tools if t.function.name == name]
+            if not chosen:
+                return None
+            tools, parallel_tool_calls = chosen, False
+        # Args are constrained as plain JSON, not Gemma's <|"|> string syntax:
+        # under a forced call the model often closes a <|"|> string with a
+        # JSON-style '"}' and no character ban stops it from running to
+        # max_tokens. JSON matches that habit and the grammar ends at the
+        # closing brace. _parse_gemma4_args reads both forms. The JSON has
+        # fixed separators and no free whitespace: xgrammar's default JSON
+        # lets the model emit spaces until max_tokens.
+        try:
+            from xgrammar.structural_tag import GrammarFormat, StructuralTag
+        except Exception as e:  # pragma: no cover - xgrammar missing/old
+            logger.warning(f"xgrammar structural tag unavailable, unconstrained: {e}")
+            return None
+        try:
+            rules, calls = [], []
+            for i, t in enumerate(tools):
+                schema = t.function.parameters or {"type": "object", "properties": {}}
+                root, body = _json_args_ebnf(f"t{i}_", schema)
+                rules.append(body)
+                calls.append(f"t{i}_call")
+                rules.append(
+                    f"t{i}_call ::= {_ebnf_lit(self.tool_call_start_token + 'call:' + t.function.name)} "
+                    f"{root} {_ebnf_lit(self.tool_call_end_token)}"
+                )
+            one = "(" + " | ".join(calls) + ")"
+            ebnf = "root ::= " + (one + "+" if parallel_tool_calls else one) + "\n" + "\n".join(rules) + "\n"
+            # protocol.py serialises this with .model_dump(by_alias=True)
+            return StructuralTag(format=GrammarFormat(grammar=ebnf))
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning(f"gemma4 structural tag build failed, unconstrained: {e}")
+            return None

@@ -37,6 +37,9 @@ from sglang.srt.arg_groups.argparse_actions import (
     DeprecatedAction,
     DeprecatedAliasStoreAction,
     print_deprecated_warning,
+    DeprecatedChoiceToFlagAction,
+    DeprecatedStoreConstAction,
+    DeprecatedStoreTrueAction,
 )
 from sglang.srt.arg_groups.choices import reject_removed_choice
 from sglang.srt.arg_groups.model_override_base import (
@@ -53,6 +56,7 @@ from sglang.srt.arg_groups.validation_hook import (
     validate_standard_mps_server_args,
 )
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend  # tmduc: cu129 CLI aliases
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.hardware_backend.mps.runtime import validate_mps_runtime
 from sglang.srt.runtime_context import (
@@ -527,6 +531,139 @@ class ServerArgs:
             choices=["lru", "fifo"],
             default=argparse.SUPPRESS,
             help="Deprecated. Use --device-lora-eviction-policy instead.",
+        )
+        # sglang-tmduc: aliases the cu129 images accepted and v0.5.23 dropped; prod
+        # workload YAMLs still pass them (e.g. --cuda-graph-max-bs).
+        parser.add_argument(
+            "--stream-output",
+            action=DeprecatedStoreTrueAction,
+            dest="incremental_streaming_output",
+            new_flag="--incremental-streaming-output",
+            help="[Deprecated] Use --incremental-streaming-output instead.",
+        )
+        parser.add_argument(
+            "--nsa-prefill-backend",
+            dest="dsa_prefill_backend",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--dsa-prefill-backend",
+            default=argparse.SUPPRESS,
+            type=str,
+            choices=[
+                "flashmla_sparse",
+                "flashmla_sparse_q8",
+                "flashmla_kv",
+                "flashmla_auto",
+                "flashinfer_sparse_mla",
+                "fa3",
+                "tilelang",
+                "aiter",
+                "trtllm",
+            ],
+            help="[Deprecated] Use --dsa-prefill-backend instead.",
+        )
+        parser.add_argument(
+            "--nsa-decode-backend",
+            dest="dsa_decode_backend",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--dsa-decode-backend",
+            default=argparse.SUPPRESS,
+            type=str,
+            choices=[
+                "flashmla_sparse",
+                "flashmla_sparse_q8",
+                "flashmla_kv",
+                "flashmla_auto",
+                "flashinfer_sparse_mla",
+                "fa3",
+                "tilelang",
+                "aiter",
+                "trtllm",
+            ],
+            help="[Deprecated] Use --dsa-decode-backend instead.",
+        )
+        parser.add_argument(
+            "--speculative-dflash-draft-window-size",
+            type=int,
+            dest="speculative_draft_window_size",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--speculative-draft-window-size",
+            help=argparse.SUPPRESS,
+        )
+        parser.add_argument(
+            "--mamba-scheduler-strategy",
+            dest="mamba_radix_cache_strategy",
+            type=str,
+            action=DeprecatedAliasStoreAction,
+            new_flag="--mamba-radix-cache-strategy",
+            default=ServerArgs.mamba_radix_cache_strategy,
+            help="Deprecated alias for --mamba-radix-cache-strategy.",
+        )
+        parser.add_argument(
+            "--cuda-graph-max-bs",
+            type=int,
+            action=DeprecatedAliasStoreAction,
+            new_flag="--cuda-graph-max-bs-decode",
+            dest="cuda_graph_max_bs_decode",
+            help="Deprecated alias for --cuda-graph-max-bs-decode.",
+        )
+        parser.add_argument(
+            "--cuda-graph-bs",
+            type=int,
+            nargs="+",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--cuda-graph-bs-decode",
+            dest="cuda_graph_bs_decode",
+            help="Deprecated alias for --cuda-graph-bs-decode.",
+        )
+        parser.add_argument(
+            "--enable-breakable-cuda-graph",
+            action=DeprecatedStoreConstAction,
+            dest="cuda_graph_backend_prefill",
+            const_value=Backend.BREAKABLE,
+            new_flag="--cuda-graph-backend-prefill=breakable",
+            help="Deprecated alias for --cuda-graph-backend-prefill=breakable.",
+        )
+        parser.add_argument(
+            "--disable-piecewise-cuda-graph",
+            action=DeprecatedStoreConstAction,
+            dest="cuda_graph_backend_prefill",
+            const_value=Backend.DISABLED,
+            new_flag="--cuda-graph-backend-prefill=disabled",
+            help="Deprecated alias for --cuda-graph-backend-prefill=disabled.",
+        )
+        parser.add_argument(
+            "--enforce-piecewise-cuda-graph",
+            action=DeprecatedStoreConstAction,
+            dest="cuda_graph_backend_prefill",
+            const_value=Backend.TC_PIECEWISE,
+            new_flag="--cuda-graph-backend-prefill=tc_piecewise",
+            help="Deprecated alias for --cuda-graph-backend-prefill=tc_piecewise. "
+            "Explicitly setting the prefill backend now skips the auto-disable "
+            "cascade automatically.",
+        )
+        parser.add_argument(
+            "--piecewise-cuda-graph-tokens",
+            type=int,
+            nargs="+",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--cuda-graph-bs-prefill",
+            dest="cuda_graph_bs_prefill",
+            help="Deprecated alias for --cuda-graph-bs-prefill.",
+        )
+        parser.add_argument(
+            "--piecewise-cuda-graph-max-tokens",
+            type=int,
+            action=DeprecatedAliasStoreAction,
+            new_flag="--cuda-graph-max-bs-prefill",
+            dest="cuda_graph_max_bs_prefill",
+            help="Deprecated alias for --cuda-graph-max-bs-prefill.",
+        )
+        parser.add_argument(
+            "--enable-gdn-replayssm-spec",
+            dest="enable_linear_replayssm_spec",
+            action=DeprecatedStoreTrueAction,
+            new_flag="--enable-linear-replayssm-spec",
+            help="[Deprecated] Use --enable-linear-replayssm-spec instead.",
         )
 
     @classmethod

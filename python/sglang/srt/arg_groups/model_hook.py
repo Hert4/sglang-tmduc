@@ -670,7 +670,14 @@ def handle_model_specific_adjustments(server_args: Any):
         prefill_backend, decode_backend = attention_backends_of(
             resolved_view(server_args)
         )
-        accepted_backends = gemma4_attention_backends()
+        # tmduc: prod Gemma4 also runs compactattn (prefill), flashprefill (bench)
+        # and flashinfer on top of the upstream allowlist.
+        accepted_backends = (
+            *gemma4_attention_backends(),
+            "compactattn",
+            "flashprefill",
+            "flashinfer",
+        )
         assert (
             prefill_backend in accepted_backends and decode_backend in accepted_backends
         ), (

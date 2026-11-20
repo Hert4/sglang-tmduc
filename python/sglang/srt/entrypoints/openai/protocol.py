@@ -1186,6 +1186,9 @@ class ChatCompletionRequest(PDRoutingFields):
     # and tool_call_constraint.
     input_ids: Optional[List[int]] = None
 
+    # Jev: false = bat request nay di xgrammar du server bat --enable-jev
+    jev: Optional[bool] = None
+
     # For request id
     rid: Optional[Union[List[str], str]] = None
     # Extra key for caller-defined request classification

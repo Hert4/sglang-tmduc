@@ -360,6 +360,14 @@ def create_triton_backend(runner):
     )
     from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 
+    import os
+    # Runner draft Frozen-KV co be KV gia (khong phai SWAKVPool) -> FA3 khong dich chi so SWA ma
+    # luc chay lai doc be SWA that cua target bang chi so full -> illegal memory access. Draft giu triton.
+    if os.environ.get("SGLANG_LAYERSPLIT_DECODE") == "1" and not runner.is_draft_worker:
+        from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
+        from sglang.srt.layers.attention.layersplit_backend import LayerSplitBackend
+
+        return LayerSplitBackend(runner, FlashAttentionBackend(runner, fa_impl_ver=int(os.environ.get("SGLANG_LAYERSPLIT_FA", "3"))), TritonAttnBackend(runner))
     return TritonAttnBackend(runner)
 
 
@@ -774,3 +782,36 @@ def create_mlu_backend(runner):
     from sglang.srt.hardware_backend.mlu.attention.mha_backend import MLUMHABackend
 
     return MLUMHABackend(runner)
+
+
+@register_attention_backend("compactattn")
+def create_compactattn_backend(runner):
+    if runner.use_mla_backend:
+        raise ValueError("compactattn backend can only be used with non-MLA models.")
+    from sglang.srt.layers.attention.compactattn_backend import CompactAttnBackend
+
+    return CompactAttnBackend(runner)
+
+
+@register_attention_backend("flashprefill")
+def create_flashprefill_backend(runner):
+    if runner.use_mla_backend:
+        raise ValueError("flashprefill backend can only be used with non-MLA models.")
+    from sglang.srt.layers.attention.flashprefill_backend import FlashPrefillAttnBackend
+
+    # Block-sparse hyper-parameters come from the CLI (--flashprefill-*); their
+    # defaults live on ServerArgs and mirror FlashPrefillAttnBackend.__init__,
+    # so an unset flag equals the backend default.
+    sa = runner.server_args
+    return FlashPrefillAttnBackend(
+        runner,
+        attention_sink=sa.flashprefill_attention_sink,
+        window=sa.flashprefill_window,
+        abs_threshold=sa.flashprefill_abs_threshold,
+        full_attention_layers=sa.flashprefill_full_attention_layers,
+        last_n_blocks=sa.flashprefill_last_n_blocks,
+        min_sparse_q_len=sa.flashprefill_min_sparse_q_len,
+        min_sparse_kv_len=sa.flashprefill_min_sparse_kv_len,
+        k_block_n=sa.flashprefill_k_block_n,
+        use_mean_correction=sa.flashprefill_use_mean_correction,
+    )

@@ -96,15 +96,35 @@ SystemOneQuestion = Annotated[
 ]
 
 
+class SystemOneAsset(BaseModel):
+    """An image that the state, instructions, or criteria name by its reference."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Optional[Literal["image"]] = None
+    format: Optional[str] = None
+    data_base64: Optional[str] = None
+    # Multipart file part name, refused by the handler: this server reads JSON only.
+    part: Optional[str] = None
+
+
 class SystemOneRequest(BaseModel):
     # Unknown top-level fields are ignored, as the published schema allows.
     state: DecisionText
     # SGLang extension, using the native chat image format or its url alone.
     images: List[DecisionImage] = Field(default_factory=list)
+    # Images keyed by reference, placed where each reference appears.
+    assets: Dict[str, SystemOneAsset] = Field(default_factory=dict)
     model: str
     questions: Dict[str, SystemOneQuestion] = Field(min_length=1)
     # SGLang extension, for chat templates whose reasoning toggle needs a kwarg.
     chat_template_kwargs: Dict[str, Any] = Field(default_factory=dict)
+    # Hidden switch to compare scoring paths: joint (default), per_question, the
+    # unverified one-pass jev r11 read (spine, yes/no only), or one answer per pass
+    # (sequential, the reference joint must equal).
+    x_scoring: SkipJsonSchema[
+        Optional[Literal["joint", "per_question", "spine", "sequential"]]
+    ] = None
 
     read_kwargs: Optional[Dict[str, Any]] = Field(
         default=None, description="Model-specific options for decision reads."

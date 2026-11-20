@@ -3,6 +3,7 @@ from typing import Optional, Tuple, Union
 
 import msgspec
 import torch
+from sglang.srt.mem_cache import stepquant_state as _stepquant
 
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
@@ -476,6 +477,14 @@ class GDNKernelDispatcher:
             raise ValueError(
                 "The Helion linear-attention backend supports KDA only, not GDN."
             )
+        elif prefill_backend.is_flashqla():
+            if not is_cuda():
+                raise ValueError("FlashQLA GDN backend requires CUDA")
+            from sglang.srt.layers.attention.linear.kernels.gdn_flashqla import (
+                FlashQLAGDNKernel,
+            )
+
+            self.extend_kernel = FlashQLAGDNKernel()
         else:
             raise ValueError(f"Unsupported GDN prefill backend: {prefill_backend}")
 
@@ -1804,10 +1813,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # A strided state pool (unified memory) is read and written in place when
         # the prefill kernels address slots by its stride, else through packed
         # copies; CPU kernels index any pool directly.
+        _sq_packed = _stepquant.is_packed(ssm_states)
         needs_state_gather = (
             self.requires_contiguous_prefill_state
             and (not is_target_verify)
             and (not is_cpu())
+            and (not _sq_packed)
             and (not conv_states.is_contiguous() or not ssm_states.is_contiguous())
             and not self._prefill_kernels_follow_slot_pitch(ssm_states)
         )
@@ -1821,6 +1832,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
             conv_states_contig = conv_states
             ssm_states_contig = ssm_states
             state_cache_indices = cache_indices
+        # STEPQuant: run the extend kernel (FlashQLA or Triton) on fp32 state: the hot
+        # rows in place, or copies of the active slots (identity-indexed) that are
+        # encoded back; conv keeps the real slots.
+        ssm_cache_indices = state_cache_indices
+        _sq_slots = None
+        if _sq_packed and not is_target_verify:
+            ssm_states_contig, ssm_cache_indices, _sq_slots = _stepquant.extend_begin(
+                ssm_states, cache_indices
+            )
 
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
@@ -1956,11 +1976,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 a,
                 b,
                 ssm_states_contig,
-                state_cache_indices,
+                ssm_cache_indices,
                 query_start_loc,
                 **kwargs,
             )
 
+            if _sq_slots is not None:
+                ssm_states.encode(ssm_states_contig.transpose(-1, -2), _sq_slots)
             if is_npu() and last_recurrent_state is not None:
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False
