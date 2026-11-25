@@ -1,0 +1,155 @@
+python/sglang/kernels/jit/csrc/inkling/inkling_all_reduce.cuh
+  s_7a1359dd27d626::t_83f2d3d3cf6181 382-384,388-395,404-412
+python/sglang/kernels/jit/csrc/inkling2/routed_quant_sm120.cuh
+  s_7a1359dd27d626::t_8338849ac75a0f 1-451
+python/sglang/kernels/ops/attention/flash_attn/cute/interface.py
+  s_7a1359dd27d626::t_b9bef1ebc85e01 30,976-984,1919,1932,2001-2004
+python/sglang/kernels/ops/attention/inkling2_attn.py
+  s_7a1359dd27d626::t_5914b83edb619b 201-202,205-206,210-212,247-248
+python/sglang/kernels/ops/attention/inkling2_decode_attention_sm90.py
+  s_7a1359dd27d626::t_b61e02982849ff 1-2,10-15,24-25,39-40,53,101-105,122-124,143-144,149-152,168-180,190-191,205-206,219
+python/sglang/kernels/ops/communication/inkling2_comm.py
+  s_7a1359dd27d626::t_0de46560832268 98-99,104-105,113,119-122,191,204,207,210,219-225
+python/sglang/kernels/ops/communication/inkling_all_reduce.py
+  s_7a1359dd27d626::t_bf45a552ff2512 22-28,33,253-255
+python/sglang/kernels/ops/elementwise/inkling2_loop.py
+  s_7a1359dd27d626::t_a4361f6f6c3bf1 1-280
+python/sglang/kernels/ops/gemm/__init__.py
+  s_7a1359dd27d626::t_5baed8d4731f04 424-452
+python/sglang/kernels/ops/gemm/inkling2_grouped_sm120.py
+  s_7a1359dd27d626::t_03680cc5f06334 1-62
+python/sglang/kernels/ops/gemm/inkling2_linear.py
+  s_7a1359dd27d626::t_2fd0f0dbf776a9 6,8-9,237-254,263-269
+python/sglang/kernels/ops/gemm/inkling2_marlin_sm90.py
+  s_7a1359dd27d626::t_0aaf5c9710772f 42-43,249-267,279-281
+python/sglang/kernels/ops/gemm/sm12x_bf16_gemv.py
+  s_7a1359dd27d626::t_076ddb7dfc46da 1-148
+python/sglang/kernels/ops/kvcache/__init__.py
+  s_7a1359dd27d626::t_f5a47f513314bf 67
+python/sglang/kernels/ops/kvcache/mxfp8_dequant_paged.py
+  s_7a1359dd27d626::t_15dd649d153629 1-150
+python/sglang/kernels/ops/moe/__init__.py
+  s_7a1359dd27d626::t_040d315d1f496f 20,411-425
+python/sglang/kernels/ops/moe/inkling2_experts_sm120.py
+  s_7a1359dd27d626::t_b0aed243ca0e56 1-146
+python/sglang/kernels/ops/quantization/__init__.py
+  s_7a1359dd27d626::t_19741d6d833438 213-222
+python/sglang/kernels/ops/quantization/inkling2_mxfp8_scales_sm120.py
+  s_7a1359dd27d626::t_d6f601c9de116a 1-19
+python/sglang/srt/arg_groups/cuda_graph_hook.py
+  s_7a1359dd27d626::t_db014529fe43ea 363-364,369
+python/sglang/srt/arg_groups/field_order.py
+  s_7a1359dd27d626::t_5acd3fc5b011fe 579-581
+python/sglang/srt/arg_groups/fields/exec_.py
+  s_7a1359dd27d626::t_9d9bd76a770ca3 315
+python/sglang/srt/arg_groups/fields/model.py
+  s_7a1359dd27d626::t_97a87151d34c31 162-192
+python/sglang/srt/arg_groups/fields/parallel.py
+  s_7a1359dd27d626::t_4e1801b3dc965d 316-320
+python/sglang/srt/arg_groups/kv_cache_hook.py
+  s_7a1359dd27d626::t_e4a66b3e0f0e8d 113-118
+python/sglang/srt/arg_groups/model_overrides/inkling.py
+  s_7a1359dd27d626::t_6dd6a6eb2187ff 12,18-33,36,55-56,72,84-109,143-148
+python/sglang/srt/arg_groups/overrides.py
+  s_7a1359dd27d626::t_c16aefcdd4de1a 56,448
+python/sglang/srt/arg_groups/pd_disaggregation_hook.py
+  s_7a1359dd27d626::t_20e1953a85c76e 310,388,398
+python/sglang/srt/configs/inkling2.py
+  s_7a1359dd27d626::t_8d3c8fdbbe8be0 1,7-21,39-42,90-96,113-139,142,145-217,236-243,255-275,327,331-332,335-336,363
+python/sglang/srt/configs/model_config.py
+  s_7a1359dd27d626::t_d4d92773604da9 39,722-723,780-784,848,1150-1151,1155-1174,1312,1465,1835-1838,1868,2724,3142,3145
+python/sglang/srt/disaggregation/encoder/preprocessor.py
+  s_7a1359dd27d626::t_063422a95ce475 938-941
+python/sglang/srt/entrypoints/openai/chat_encoding.py
+  s_7a1359dd27d626::t_6efa7e7229ea0e 40-41,55
+python/sglang/srt/entrypoints/openai/chat_encoding_adapters.py
+  s_7a1359dd27d626::t_b7953a2c4c0bc7 385-386,399,421,425-437
+python/sglang/srt/entrypoints/openai/serving_chat.py
+  s_7a1359dd27d626::t_40e3450488f550 648
+python/sglang/srt/entrypoints/openai/serving_inkling.py
+  s_7a1359dd27d626::t_2848e11e8840f9 6,30,37-38,61,70-75,125
+python/sglang/srt/environ.py
+  s_7a1359dd27d626::t_d5a92ac88528f4 2327-2329
+python/sglang/srt/hf_transformers/common.py
+  s_7a1359dd27d626::t_3a7438c90d96e0 103-107,195
+python/sglang/srt/hf_transformers/processor.py
+  s_7a1359dd27d626::t_dac9654b2bc739 321
+python/sglang/srt/layers/attention/flashattention_backend.py
+  s_7a1359dd27d626::t_106485123ae62c 57,234-239,563-569,583-626,2009-2029,2141,2586-2590,2694,2698-2704
+python/sglang/srt/layers/logits_processor.py
+  s_7a1359dd27d626::t_861dc83ac5794e 1431-1438
+python/sglang/srt/layers/quantization/unquant.py
+  s_7a1359dd27d626::t_5f9e672eaf4d1d 227-229,487,584-599,833-888,1160-1162,1251-1256
+python/sglang/srt/mem_cache/draft_kv_budget.py
+  s_7a1359dd27d626::t_2acf2fe73ab656 19,29-31,44
+python/sglang/srt/mem_cache/kv/router.py
+  s_7a1359dd27d626::t_da85a5d43fcdbe 65-67
+python/sglang/srt/mem_cache/kv_cache_configurator.py
+  s_7a1359dd27d626::t_5d6f41d5e73d1c 479
+python/sglang/srt/mem_cache/memory_pool.py
+  s_7a1359dd27d626::t_e9d6c9846b80fa 3983-3990,4016-4017,4266-4268
+python/sglang/srt/model_executor/model_runner_components/cuda_graph_setup.py
+  s_7a1359dd27d626::t_5e96cef624527a 710-717,722-723
+python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py
+  s_7a1359dd27d626::t_72b2a1e8e20f87 120-126,238-243
+python/sglang/srt/model_executor/pool_configurator.py
+  s_7a1359dd27d626::t_b05d560ae0b8eb 62,656-662,891-904,966-968,976,986
+python/sglang/srt/models/dspark.py
+  s_7a1359dd27d626::t_508880e791129b 22-25,146-149
+python/sglang/srt/models/inkling2.py
+  s_7a1359dd27d626::t_467beffd8c1c4d 11-13,37-42,57,67,108-115,117-130,132-165,171-192,227-229,232,240,279,302-310,355-360,367-423,452-454,527,532,535-536,658-661,674-679,682
+python/sglang/srt/models/inkling2_vision.py
+  s_7a1359dd27d626::t_a65a14383166ba 87
+python/sglang/srt/models/inkling_common/inkling2_attn.py
+  s_7a1359dd27d626::t_1c12fc3afbc704 216-224,226-250,272-288,297-298,443-460,465,476,483,490,502-503,507,514,538,552,578-579,589,609
+python/sglang/srt/models/inkling_common/inkling2_attn_res.py
+  s_7a1359dd27d626::t_4d33a37d285593 133-139,144-151
+python/sglang/srt/models/inkling_common/inkling2_loop.py
+  s_7a1359dd27d626::t_d48a0c7741d0a8 1-68
+python/sglang/srt/models/inkling_common/inkling2_moe.py
+  s_7a1359dd27d626::t_81a2a41907dcb4 8,23,41,61-63,245-247,256,259-260,276-295,340,360,381,401-403,430,437,442-498,501-502,504-505,508,515-518,521-523,551-557,591-609,613-614,620-621,627-628,630-631,705-706,730-734,745-746,799-806,808-825,827-828,830-832,852-963,1060-1061,1074-1078,1090,1097-1101,1103,1110,1223-1231,1235-1238
+python/sglang/srt/models/inkling_common/inkling2_sconv.py
+  s_7a1359dd27d626::t_6ac623be0e39c6 1-2,57-65
+python/sglang/srt/multimodal/processors/inkling2.py
+  s_7a1359dd27d626::t_fe471a6a2696e2 1-4,11
+python/sglang/srt/parser/inkling_renderer.py
+  s_7a1359dd27d626::t_0373cd15a7c423 16,25-30,108,112-114,143-148,150-215
+python/sglang/srt/speculative/dspark_components/dspark_config.py
+  s_7a1359dd27d626::t_55844dd643dac8 188-190,241-244,246-249,252
+python/sglang/srt/speculative/spec_info.py
+  s_7a1359dd27d626::t_0a4076f84c173d 337,339-340
+test/registered/attention/test_tree_attention.py
+  s_7a1359dd27d626::t_ef535cda7726ad 146
+test/registered/kernels/ops/communication/test_collectives.py
+  s_7a1359dd27d626::t_fa18525bc7256a 5,18,113-142
+test/registered/kernels/ops/elementwise/test_inkling2_loop.py
+  s_7a1359dd27d626::t_87b7889ad5c782 1-65
+test/registered/kernels/ops/gemm/test_marlin_moe_gemv.py
+  s_7a1359dd27d626::t_54db5071d28c12 31,35,37,55,60,72-81
+test/registered/unit/models/test_inkling2.py
+  s_7a1359dd27d626::t_4ff6fe73636436 16-22,171-241,424-460
+test/registered/unit/models/test_inkling2_attention_kernels.py
+  s_7a1359dd27d626::t_fba2a632899506 397
+test/registered/unit/models/test_inkling2_moe_kernels.py
+  s_7a1359dd27d626::t_424090563ea431 17-21,278-319
+test/registered/unit/parser/test_inkling2_renderer.py
+  s_7a1359dd27d626::t_c84f54452938fc 3,503-665
+test/registered/unit/test_model_overrides.py
+  s_7a1359dd27d626::t_562b0fe05cf68c 238,1300-1312,1333,1344-1347
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "d8598703a11142e0af5ad070399f569094bd604b",
+  "prompts": {},
+  "sessions": {
+    "s_7a1359dd27d626": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80999fb1-fc8d-494f-b4e6-013a06e2de8c",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
