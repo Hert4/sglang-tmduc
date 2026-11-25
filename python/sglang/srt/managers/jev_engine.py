@@ -252,23 +252,25 @@ def _mo_mis() -> None:
     from sglang.srt.managers.scheduler_components import batch_result_processor as brp
     goc_move = brp.SchedulerBatchResultProcessor.move_logprobs_to_cpu
 
-    def move_logprobs_to_cpu(self, *, batch, logits_output):
+    def _wrap_lists(logits_output):
         for k in ("next_token_token_ids_logprobs_val", "next_token_top_logprobs_val", "next_token_top_logprobs_idx"):
             v = getattr(logits_output, k, None)
             if v and any(isinstance(x, list) for x in v):
                 setattr(logits_output, k, [_L(x) if isinstance(x, list) else x for x in v])
-        return goc_move(self, batch=batch, logits_output=logits_output)
+
+    # Pass every other argument through untouched: upstream keeps adding keyword arguments to these methods
+    # (e.g. still_in_batch_rows), and a fixed signature here kills the scheduler on the first decode.
+    def move_logprobs_to_cpu(self, *a, **kw):
+        _wrap_lists(kw.get("logits_output"))
+        return goc_move(self, *a, **kw)
     brp.SchedulerBatchResultProcessor.move_logprobs_to_cpu = move_logprobs_to_cpu
     # Cung loi o duong DECODE (_normalize_decode_outputs): overlap dua req jev vao batch decode cung req thuong.
     # Day cung la nghi pham vu token_ids_logprob lam sap pod 17/09.
     goc_norm = brp.SchedulerBatchResultProcessor._normalize_decode_outputs
 
-    def _normalize_decode_outputs(self, *, batch, result, logits_output, next_token_ids):
-        for k in ("next_token_token_ids_logprobs_val", "next_token_top_logprobs_val", "next_token_top_logprobs_idx"):
-            v = getattr(logits_output, k, None)
-            if v and any(isinstance(x, list) for x in v):
-                setattr(logits_output, k, [_L(x) if isinstance(x, list) else x for x in v])
-        return goc_norm(self, batch=batch, result=result, logits_output=logits_output, next_token_ids=next_token_ids)
+    def _normalize_decode_outputs(self, *a, **kw):
+        _wrap_lists(kw.get("logits_output"))
+        return goc_norm(self, *a, **kw)
     brp.SchedulerBatchResultProcessor._normalize_decode_outputs = _normalize_decode_outputs
     P._jev_mis_va = True
 
