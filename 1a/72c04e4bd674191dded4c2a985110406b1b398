@@ -1,0 +1,25 @@
+python/sglang/srt/entrypoints/openai/serving_base.py
+  s_0d583a9def7626::t_555ece9e556c5f 218-243
+python/sglang/srt/entrypoints/openai/serving_chat.py
+  s_0d583a9def7626::t_6b0691deb860f4 2553-2557
+python/sglang/srt/entrypoints/openai/serving_completions.py
+  s_0d583a9def7626::t_2029245e775a95 214-218
+test/registered/core/test_request_queue_validation.py
+  s_0d583a9def7626::t_92bd8a2b533074 6-7,79-119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "1a72c04e4bd674191dded4c2a985110406b1b398",
+  "prompts": {},
+  "sessions": {
+    "s_0d583a9def7626": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "63027aa2-fe4f-4de5-af0e-851def9b9525",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
