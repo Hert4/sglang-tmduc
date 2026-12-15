@@ -1,0 +1,19 @@
+test/registered/core/test_request_queue_validation.py
+  s_b9d88fa978536a::t_a1379fac6d2a7f 101-106,116-123
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "b28c2bffbd455bc39ccbd0bcb12d9f36caa1c895",
+  "prompts": {},
+  "sessions": {
+    "s_b9d88fa978536a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "dcf63982-2e78-48db-af57-5dca28bebc08",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
