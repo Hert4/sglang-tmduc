@@ -1,0 +1,43 @@
+python/sglang/srt/entrypoints/systemone/serving.py
+  s_e77ed109b00fb3::t_cbead4e1a9df54 9
+  s_e77ed109b00fb3::t_349890d60753d4 19,21-22
+  s_e77ed109b00fb3::t_5365c733db3e6f 41
+  s_e77ed109b00fb3::t_41225e2cc72c3e 132-136
+  s_e77ed109b00fb3::t_95c10a0eb1c9e2 160-168
+  s_e77ed109b00fb3::t_fa0d0d3ffa1462 351-354
+  s_e77ed109b00fb3::t_b97e753c6e271c 525-621
+  s_e77ed109b00fb3::t_b5929331396922 622-623
+  s_e77ed109b00fb3::t_59bf7ec1fedc13 395
+  s_e77ed109b00fb3::t_e24f68466eb9f4 107-111,114-115
+docs/docs/supported-models/decision_models.mdx
+  s_e77ed109b00fb3::t_78a510275b71b4 440-470
+  s_e77ed109b00fb3::t_6bb4f83b8b52d6 433
+python/sglang/srt/entrypoints/openai/serving_decisions.py
+  s_e77ed109b00fb3::t_0dc0a264958409 326,328,332-334,343
+  s_e77ed109b00fb3::t_aa86009b47eaa7 366
+  s_e77ed109b00fb3::t_d41b58ce486488 7
+  s_e77ed109b00fb3::t_ddc108b44556b4 536-557
+  s_e77ed109b00fb3::t_c4ec86a08f5ad2 356
+python/sglang/srt/entrypoints/systemone/protocol.py
+  s_e77ed109b00fb3::t_172225781999df 99-112,118-119
+test/registered/unit/entrypoints/openai/test_serving_decisions.py
+  s_e77ed109b00fb3::t_fd38956ca4c0e7 681-858
+  s_e77ed109b00fb3::t_7ea496186e8ecb 518-519
+  s_e77ed109b00fb3::t_c4811e8e2be93f 859-862
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "810182b89dece2a51857d4f53b89cbe92059bd61",
+  "prompts": {},
+  "sessions": {
+    "s_e77ed109b00fb3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b2c672e6-ff8d-4264-8d25-ef13946b9d52",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
