@@ -1,0 +1,21 @@
+python/sglang/srt/managers/jev_engine.py
+  s_6f3723bc1b30a3::t_183d768dff921e 178-179
+python/sglang/srt/models/gemma4_causal.py
+  s_6f3723bc1b30a3::t_e8a27d8f401568 497-498
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "791a472c58ea7ca0dfe4d5ae77036b72f07ba667",
+  "prompts": {},
+  "sessions": {
+    "s_6f3723bc1b30a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "07f61896-d5e1-429f-bae0-aa2c16d9372b",
+        "model": "unknown"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
