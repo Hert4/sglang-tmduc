@@ -1,0 +1,157 @@
+docker/Dockerfile.misa-thin
+  s_6f3723bc1b30a3::t_b8f4e76cbba2b8 1-21
+docker/configs/runai_sitecustomize.py
+  s_6f3723bc1b30a3::t_0ee211e3815a69 1-34
+python/sglang/kernels/ops/attention/extend_attention.py
+  s_6f3723bc1b30a3::t_4dbb36a216ed28 163-190,1206-1208
+python/sglang/kernels/ops/attention/flash_attn/cute/utils.py
+  s_6f3723bc1b30a3::t_77b2c7faaa2859 422-432
+python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
+  s_6f3723bc1b30a3::t_a8bf5c593faaa2 31-37,322-324
+python/sglang/kernels/ops/attention/verify_mla.py
+  s_6f3723bc1b30a3::t_aa1f28d39bb393 34-38
+python/sglang/kernels/ops/attention/verify_splitkv.py
+  s_6f3723bc1b30a3::t_8f5f622058f5db 42-43,147,214-220,231-233,251,473,500,537,599,622,702-704,757-758,851-852,882
+python/sglang/srt/arg_groups/attention_hook.py
+  s_6f3723bc1b30a3::t_518c889c96e090 449-469
+python/sglang/srt/arg_groups/choices.py
+  s_6f3723bc1b30a3::t_6c7a8b3efd5e1a 91-92,300
+python/sglang/srt/arg_groups/fields/exec_.py
+  s_6f3723bc1b30a3::t_a81df35a6f7b42 554-620,706-722,827-832
+python/sglang/srt/arg_groups/fields/serving.py
+  s_6f3723bc1b30a3::t_55e2a1376c5c4e 71-88
+python/sglang/srt/arg_groups/mamba_hook.py
+  s_6f3723bc1b30a3::t_c2f3a6063bbeab 29-72,124-128
+python/sglang/srt/arg_groups/model_hook.py
+  s_6f3723bc1b30a3::t_b1a5ab12d7e2a1 673-680
+python/sglang/srt/arg_groups/model_overrides/qwen3_5.py
+  s_6f3723bc1b30a3::t_eb382261ec1b80 23
+python/sglang/srt/arg_groups/pd_disaggregation_hook.py
+  s_6f3723bc1b30a3::t_938c714de918d8 403
+python/sglang/srt/configs/model_config.py
+  s_6f3723bc1b30a3::t_eb442ea446dc3a 3275
+python/sglang/srt/entrypoints/openai/admission.py
+  s_6f3723bc1b30a3::t_0939c5256ae978 1-340
+python/sglang/srt/entrypoints/openai/jev.py
+  s_6f3723bc1b30a3::t_0ced6f1d0fa36a 1-894
+python/sglang/srt/entrypoints/openai/probe_guard.py
+  s_6f3723bc1b30a3::t_035ac13b00fb06 1-145
+python/sglang/srt/entrypoints/openai/protocol.py
+  s_6f3723bc1b30a3::t_903be70ec0f753 1189-1191
+python/sglang/srt/entrypoints/openai/serving_base.py
+  s_6f3723bc1b30a3::t_bda9d652248f22 16,90-93,157-164,171,174-176
+python/sglang/srt/entrypoints/openai/serving_chat.py
+  s_6f3723bc1b30a3::t_2476a835353c77 98-102,2750,4094-4104,4215-4217,4605-4615,4648-4649
+python/sglang/srt/entrypoints/openai/serving_decisions.py
+  s_6f3723bc1b30a3::t_eb408c99ecebf7 7,34,89-92,329,331,335-337,346,359,369,465,468,471-472,487-544,596-617
+python/sglang/srt/entrypoints/openai/specprefill.py
+  s_6f3723bc1b30a3::t_7f2964a3e943fe 1-220
+python/sglang/srt/entrypoints/systemone/protocol.py
+  s_6f3723bc1b30a3::t_3463ace20e9d4a 99-110,116-117,122-127
+python/sglang/srt/entrypoints/systemone/serving.py
+  s_6f3723bc1b30a3::t_22b8f684431bef 7-8,11-12,18,20,24,26-27,30,45,68-84,102-165,196,198-203,242-244,250-251,427-431,442,450,466-470,475,477-483,486-487,490-493,555-706,722-730,732-779,782,787,792,799,807-950
+python/sglang/srt/environ.py
+  s_6f3723bc1b30a3::t_2eb36ed8797dbe 772-774
+python/sglang/srt/function_call/gemma4_detector.py
+  s_6f3723bc1b30a3::t_a69a4d08b0639e 5,7,14,133-163,165-170,173-179,581-583,586-587,589-640
+python/sglang/srt/function_call/gemma4_grammar.py
+  s_6f3723bc1b30a3::t_4da1897a152284 1-220
+python/sglang/srt/layers/attention/attention_registry.py
+  s_6f3723bc1b30a3::t_a6ec694fa4cde0 363-370,785-817
+python/sglang/srt/layers/attention/compactattn_backend.py
+  s_6f3723bc1b30a3::t_dbaa30d9d03248 1-301
+python/sglang/srt/layers/attention/flashinfer_backend.py
+  s_6f3723bc1b30a3::t_e0e3b5ad7b1eb7 1466,1861-1893,2017,2060,2079,2081,2151-2152,2174-2175,2210-2242,2453,2551,2577,2579,2647-2648,2762-2763
+python/sglang/srt/layers/attention/flashprefill_backend.py
+  s_6f3723bc1b30a3::t_dc0131b702317c 1-565
+python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+  s_6f3723bc1b30a3::t_6a24d2854ba24b 9,1367-1369
+python/sglang/srt/layers/attention/layersplit_backend.py
+  s_6f3723bc1b30a3::t_81c89e7221d743 1-140
+python/sglang/srt/layers/attention/linear/gdn_backend.py
+  s_6f3723bc1b30a3::t_f051765866f992 6,480-487,1816,1821,1835-1843,1979,1984-1985
+python/sglang/srt/layers/attention/linear/kernels/gdn_flashqla.py
+  s_6f3723bc1b30a3::t_bafeebc903e8cd 1-205
+python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+  s_6f3723bc1b30a3::t_0e2d6423eee416 5,167-172
+python/sglang/srt/layers/attention/linear/utils.py
+  s_6f3723bc1b30a3::t_14eff5fc059bd0 55,85-87
+python/sglang/srt/layers/attention/triton_backend.py
+  s_6f3723bc1b30a3::t_7e2a0f6d201d47 332-337,346-349,2308-2310
+python/sglang/srt/layers/logits_processor.py
+  s_6f3723bc1b30a3::t_9166b1c61a54c0 75,1339-1348
+python/sglang/srt/layers/probe_scorer.py
+  s_6f3723bc1b30a3::t_4de2f70b93ac40 1-54
+python/sglang/srt/layers/specprefill_score.py
+  s_6f3723bc1b30a3::t_1fe7582d2ba773 1-181
+python/sglang/srt/managers/jev_engine.py
+  s_6f3723bc1b30a3::t_37b8aedb8bf8e9 1-367
+python/sglang/srt/managers/paratempo.py
+  s_6f3723bc1b30a3::t_e14a89745ee038 1-567
+python/sglang/srt/managers/scheduler.py
+  s_6f3723bc1b30a3::t_9a4fc27128c989 4017-4018,6104-6105,6154-6155,7257
+python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+  s_6f3723bc1b30a3::t_37d6849419c440 819-822,1017-1023
+python/sglang/srt/managers/tokenizer_manager.py
+  s_6f3723bc1b30a3::t_bfddfad20047bf 170,1866-1867,4989-4990
+python/sglang/srt/managers/tokenizer_manager_score_mixin.py
+  s_6f3723bc1b30a3::t_bb9dd1bf069f21 427-429
+python/sglang/srt/mem_cache/common.py
+  s_6f3723bc1b30a3::t_096856b0f043a2 566-568
+python/sglang/srt/mem_cache/dasc_plan.py
+  s_6f3723bc1b30a3::t_b774b9fc3d3c0f 1-114
+python/sglang/srt/mem_cache/kv/state_storage.py
+  s_6f3723bc1b30a3::t_7af09874515887 17-18,202-209,286-289
+python/sglang/srt/mem_cache/kv_cache_configurator.py
+  s_6f3723bc1b30a3::t_639af4318143ee 12,4009-4010,4502-4506
+python/sglang/srt/mem_cache/mamba_checkpoint_pool.py
+  s_6f3723bc1b30a3::t_052dd38a43d73a 71,73,75-82,85,101,105-107,109-137,171-184,187-202,213-218,229-234,238,241-242,259,263,275,352,361-364,418-437,449-451,472-474
+python/sglang/srt/mem_cache/memory_pool.py
+  s_6f3723bc1b30a3::t_8f18f9c0301d42 40,983-991,1866
+python/sglang/srt/mem_cache/stepquant_state.py
+  s_6f3723bc1b30a3::t_eafe26aa19ac29 1-637
+python/sglang/srt/mem_cache/unified_cache/components/mamba.py
+  s_6f3723bc1b30a3::t_94888de5598755 10-11,939-940,942,968,1033-1035,1141-1142
+python/sglang/srt/mem_cache/unified_cache/tree_core_registry.py
+  s_6f3723bc1b30a3::t_6183950a191862 70-77
+python/sglang/srt/mem_cache/unified_cache/unified_tree_core.py
+  s_6f3723bc1b30a3::t_6b1ced7ba3de6e 21,97,505-528,1080-1082,1130,1136,1146,1222-1269,1274,1282-1291,1312-1324
+python/sglang/srt/model_executor/model_runner.py
+  s_6f3723bc1b30a3::t_7cf2bf6bad5c78 123,1901-1902,2482-2483,2487-2489
+python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+  s_6f3723bc1b30a3::t_71911471bcb245 26,228-232,284-285,297,306-318,333
+python/sglang/srt/models/gemma4_causal.py
+  s_6f3723bc1b30a3::t_dc4ff9280229d3 61,63-66,496-499,511,613-618
+python/sglang/srt/models/gemma4_mm.py
+  s_6f3723bc1b30a3::t_41faade375842f 1153-1161,1163-1164
+python/sglang/srt/models/qwen3_5.py
+  s_6f3723bc1b30a3::t_046d91503889c6 46-48,1698-1703
+python/sglang/srt/sampling/sampling_params.py
+  s_6f3723bc1b30a3::t_f635de28d9ac68 18,360-361
+python/sglang/srt/server_args.py
+  s_6f3723bc1b30a3::t_eab3f2ab13b85f 40-42,59,535-667
+python/sglang/srt/speculative/frozen_kv_mtp_utils.py
+  s_6f3723bc1b30a3::t_28fb3f193ebe38 52-53,77-100,104-105
+test/manual/test_jev_engine_hybrid.py
+  s_6f3723bc1b30a3::t_eeb22dea93527f 1-32
+test/manual/test_mamba_tail_replay.py
+  s_6f3723bc1b30a3::t_55792ab264bcd7 1-111
+test/manual/test_stepquant_wrap_graph.py
+  s_6f3723bc1b30a3::t_a36312061f5d18 1-9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "14d9b58a210673833f78035c7d2560c08ac490e5",
+  "prompts": {},
+  "sessions": {
+    "s_6f3723bc1b30a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "07f61896-d5e1-429f-bae0-aa2c16d9372b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
