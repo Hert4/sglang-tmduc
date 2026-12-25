@@ -621,7 +621,10 @@ def validate(server_args):
         return
     g = lambda name, default=None: getattr(server_args, name, default)
     bad = []
-    if callable(g("enable_mamba_extra_buffer_lazy")) and server_args.enable_mamba_extra_buffer_lazy():
+    # Resolved values live in the config bags, not on the raw ServerArgs.
+    from sglang.srt.runtime_context import get_exec, get_parallel
+
+    if get_exec().mamba.enable_mamba_extra_buffer_lazy:
         bad.append("extra_buffer_lazy mamba radix strategy (use extra_buffer or no_buffer)")
     if g("speculative_algorithm"):
         bad.append("speculative decoding")
@@ -637,7 +640,7 @@ def validate(server_args):
         bad.append("PD disaggregation")
     if (g("pp_size", 1) or 1) > 1:
         bad.append("pipeline parallel")
-    if g("enable_dp_attention"):
+    if get_parallel().attn_dp_size > 1:
         bad.append("DP attention")
     if int(g("dasc_wmax", 0) or 0) > 0:
         bad.append("DASC (--dasc-wmax)")
