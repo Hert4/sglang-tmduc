@@ -1,0 +1,19 @@
+python/sglang/srt/mem_cache/stepquant_state.py
+  s_6f3723bc1b30a3::t_bbf25817b90cff 624-627,643
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "736df30d33303f1f4e5ee21ff12ca196db8340a6",
+  "prompts": {},
+  "sessions": {
+    "s_6f3723bc1b30a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "07f61896-d5e1-429f-bae0-aa2c16d9372b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
