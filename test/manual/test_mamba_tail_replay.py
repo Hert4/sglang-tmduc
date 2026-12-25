@@ -10,6 +10,7 @@ from unittest import mock
 
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.components.base import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 from sglang.srt.managers.schedule_batch import Req
@@ -45,7 +46,7 @@ def insert(cache, allocator, pool, tokens):
         origin_input_ids=array("q"),
         sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
     )
-    pool.alloc([req])
+    acquire_rows(pool, pool.state, [req])
     value = allocator.alloc(len(tokens))
     cache.insert(
         InsertParams(
