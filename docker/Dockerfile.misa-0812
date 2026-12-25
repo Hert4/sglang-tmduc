@@ -1,0 +1,8 @@
+# syntax=docker/dockerfile:1.7
+# upstream nightly 08/12 (51d9f3de, co fix JPEG xam -> RGB #51822) + python/sglang cua fork (rebase len 51d9f3de).
+# COPY --link: khong can bung image goc (may dev it dia). Khong co flashprefill (v2 khong dung).
+FROM lmsysorg/sglang:nightly-dev-cu13-20261208-51d9f3de
+COPY --link python/sglang /sgl-workspace/sglang/python/sglang
+COPY --link docker/configs/runai_sitecustomize.py /opt/runai-shim/sitecustomize.py
+ENV LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH}"
+ENV PYTHONPATH=/opt/runai-shim
