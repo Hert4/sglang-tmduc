@@ -1,0 +1,30 @@
+python/sglang/srt/entrypoints/openai/specprefill.py
+  s_514f96873fbda8::t_20ba6eac4d04e5 140,147,152-153
+  s_6f3723bc1b30a3::t_39ab8101871300 137-139
+test/manual/test_specprefill_input_ids.py
+  s_6f3723bc1b30a3::t_e0ecf89b97c2cb 1-91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "e5b762feacbac26ef7c5596a1fe2b73f7f7c27b8",
+  "prompts": {},
+  "sessions": {
+    "s_514f96873fbda8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "02254486-ec41-4973-a61c-361ba1a4581a",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    },
+    "s_6f3723bc1b30a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "07f61896-d5e1-429f-bae0-aa2c16d9372b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
