@@ -175,8 +175,8 @@ def them(sched, can_run_list: List[Any], adder) -> List[Any]:
         # ponytail: moi nhanh giu 1 req slot + (hau to + 1 token decode du cua overlap + 1 trang).
         can = sum(len(ids) - L + 2 + getattr(sched, "page_size", 1) for ids, L in nhanh)
         rem = adder.rem_total_tokens
-        if adder.is_hybrid_swa:
-            rem = min(rem, adder.rem_swa_tokens)
+        if sched.token_to_kv_pool_allocator.has_window_pool:
+            rem = min(rem, adder.memory_budget.remaining_window_tokens)
         if adder.rem_chunk_tokens is not None:  # khong vuot chunked_prefill_size (graph prefill / buffer)
             # JEV_CHUNK_SLACK: nhanh duoc vuot chunk toi da chung nay token (batch vuot co graph thi chay eager,
             # model_runner.can_run_graph). Mac dinh 0 = nhu cu. KV that van chan boi rem_total_tokens o tren.

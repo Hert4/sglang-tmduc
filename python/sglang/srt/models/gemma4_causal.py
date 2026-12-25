@@ -494,8 +494,8 @@ class Gemma4Attention(nn.Module):
         )
 
         if os.environ.get("SGL_NONCAUSAL") == "1" and layer_id == 0:
-            from sglang.srt.server_args import get_global_server_args
-            _a = get_global_server_args()
+            from sglang.srt.runtime_context import get_server_args
+            _a = get_server_args()
             assert _a.disable_radix_cache and not (_a.chunked_prefill_size or 0) > 0, "SGL_NONCAUSAL=1 can --disable-radix-cache --chunked-prefill-size -1"
         self.attn = RadixAttention(
             self.num_heads,
