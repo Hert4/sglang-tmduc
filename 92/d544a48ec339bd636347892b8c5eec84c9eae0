@@ -1,0 +1,23 @@
+python/sglang/srt/entrypoints/openai/serving_base.py
+  s_6f3723bc1b30a3::t_2e9e94d9a66200 276-303
+python/sglang/srt/entrypoints/openai/serving_chat.py
+  s_6f3723bc1b30a3::t_f562cd0be2c0ba 4118-4122
+python/sglang/srt/entrypoints/openai/serving_completions.py
+  s_6f3723bc1b30a3::t_0cab69ef26b71f 216-220
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "92d544a48ec339bd636347892b8c5eec84c9eae0",
+  "prompts": {},
+  "sessions": {
+    "s_6f3723bc1b30a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "07f61896-d5e1-429f-bae0-aa2c16d9372b",
+        "model": "unknown"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
