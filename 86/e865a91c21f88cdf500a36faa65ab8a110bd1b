@@ -1,0 +1,23 @@
+python/sglang/srt/entrypoints/clairic_systemone.py
+  s_709ca688a20201::t_b40fd83e83300a 1-207
+docker/Dockerfile.misa-clairic
+  s_709ca688a20201::t_7f16f93049cf1a 1-8
+docker/build-misa-clairic.sh
+  s_709ca688a20201::t_df12bff3747c95 1-8
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "86e865a91c21f88cdf500a36faa65ab8a110bd1b",
+  "prompts": {},
+  "sessions": {
+    "s_709ca688a20201": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a2121046-af7b-4697-884e-faa726fa0d7e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
