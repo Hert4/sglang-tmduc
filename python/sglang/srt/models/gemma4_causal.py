@@ -86,7 +86,9 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
     get_lora,
+    get_memory,
     get_parallel,
+    get_schedule,
     get_server_args,
 )
 from sglang.srt.utils import is_cpu
@@ -494,9 +496,9 @@ class Gemma4Attention(nn.Module):
         )
 
         if os.environ.get("SGL_NONCAUSAL") == "1" and layer_id == 0:
-            from sglang.srt.runtime_context import get_server_args
-            _a = get_server_args()
-            assert _a.disable_radix_cache and not (_a.chunked_prefill_size or 0) > 0, "SGL_NONCAUSAL=1 can --disable-radix-cache --chunked-prefill-size -1"
+            # Resolved values: raw chunked_prefill_size stays None when unset,
+            # the GPU default is only in the schedule bag.
+            assert get_memory().disable_radix_cache and not (get_schedule().chunked_prefill_size or 0) > 0, "SGL_NONCAUSAL=1 can --disable-radix-cache --chunked-prefill-size -1"
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,

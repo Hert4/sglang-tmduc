@@ -28,13 +28,6 @@ def fused_qkvzba_split_reshape_cat_kernel(
     a,
     mixed_qkvz,
     mixed_ba,
-    # Row stride cua mixed_qkvz/mixed_ba (phan tu). KHONG duoc coi bang
-    # TOTAL_QKVZ/TOTAL_BA: finalize_fused_in_proj (qwen3_5.py) tra ve LAT CAT
-    # cot cua mot GEMM gop, row stride = tong chieu rong. Hang 0 luon dung
-    # (0*stride) nen loi chi lo tu token thu 2 -> 'prompt 1 token dung, dai
-    # hon thi rac'. PR #36497 co san 2 tham so nay; main bo di.
-    qkvz_row_stride,
-    ba_row_stride,
     NUM_HEADS_QK: tl.constexpr,
     NUM_HEADS_V: tl.constexpr,
     HEAD_QK: tl.constexpr,
