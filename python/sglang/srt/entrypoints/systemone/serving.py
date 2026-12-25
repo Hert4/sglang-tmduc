@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import base64
-import binascii
 import json
 import math
 import os
 import re
 import string
+import uuid
 from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
@@ -23,8 +22,6 @@ from PIL import Image
 
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentImageURL
 from sglang.srt.entrypoints.openai.serving_decisions import (
-    ASSET_CLOSE,
-    ASSET_OPEN,
     EncodedQuestion,
     OpenAIServingDecisions,
     _encode_all,
@@ -215,6 +212,11 @@ class SystemOneServing(OpenAIServingDecisions):
             return (
                 f"model names the LoRA adapter {adapter!r}, which {route} "
                 "does not support"
+            )
+        if request.assets:
+            return (
+                f"{route} assets are not supported by this checkpoint's head, "
+                "which places images ahead of the prompt; send images instead"
             )
         if request.images and self.tokenizer_manager.mm_processor is None:
             return f"{route} images require a model served with multimodal input"
@@ -427,7 +429,7 @@ class SystemOneServing(OpenAIServingDecisions):
         self,
         request: SystemOneRequest,
         views: List[QuestionView],
-        assets: List[ChatCompletionMessageContentImageURL],
+        assets: Dict[str, ChatCompletionMessageContentImageURL],
     ) -> _Encodes:
         """Prompt and label ids for each question, in request order."""
         if self.question_encoder is not None:
@@ -490,7 +492,7 @@ class SystemOneServing(OpenAIServingDecisions):
         self,
         request: SystemOneRequest,
         views: List[QuestionView],
-        assets: List[ChatCompletionMessageContentImageURL],
+        assets: Dict[str, ChatCompletionMessageContentImageURL],
     ) -> Iterator[EncodedQuestion]:
         """Prompt and code ids for each question, as the decision checkpoint was trained."""
         codes = self.decision_config["codes"]
@@ -862,6 +864,8 @@ class SystemOneServing(OpenAIServingDecisions):
 
 # MIME subtype of each accepted asset format.
 _ASSET_MIME = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg"}
+# Standard base64 with padding, checked without decoding the image.
+_BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
 
 def _asset_image(reference: str, asset) -> ChatCompletionMessageContentImageURL:
@@ -879,12 +883,9 @@ def _asset_image(reference: str, asset) -> ChatCompletionMessageContentImageURL:
     mime = _ASSET_MIME.get(asset.format)
     if mime is None:
         raise ValueError(f"asset {reference!r} format must be png, jpg, or jpeg")
-    try:
-        # validate=True refuses whitespace, a data: prefix, and other non-alphabet text.
-        valid = bool(base64.b64decode(asset.data_base64, validate=True))
-    except binascii.Error:
-        valid = False
-    if not valid:
+    data = asset.data_base64
+    # Refuses whitespace, a data: prefix, and other non-alphabet text.
+    if not data or len(data) % 4 or not _BASE64.fullmatch(data):
         raise ValueError(f"asset {reference!r} data_base64 is not standard base64")
     # A full data URL, since bare base64 can be read as a file path.
     return ChatCompletionMessageContentImageURL(
@@ -894,21 +895,23 @@ def _asset_image(reference: str, asset) -> ChatCompletionMessageContentImageURL:
 
 def _bind_assets(
     request: SystemOneRequest,
-) -> Tuple[SystemOneRequest, List[ChatCompletionMessageContentImageURL]]:
+) -> Tuple[SystemOneRequest, Dict[str, ChatCompletionMessageContentImageURL]]:
     """A copy of the request with each asset reference replaced by its mark, and
-    the asset images in mark order.
+    the image of each mark.
 
     References match as text inside string values, never inside object keys. A
     string that is exactly a reference matches first, then longer references
     before shorter ones, left to right without overlap. Every use is another copy
     of the image."""
     if not request.assets:
-        return request, []
+        return request, {}
     references = list(request.assets)
     if sum(len(reference.encode()) for reference in references) > 65536:
         raise ValueError("asset references must total at most 65536 bytes")
     images = [_asset_image(r, request.assets[r]) for r in references]
-    marks = {r: f"{ASSET_OPEN}{i}{ASSET_CLOSE}" for i, r in enumerate(references)}
+    # A fresh random token, so text in the request does not hold a mark by chance.
+    token = uuid.uuid4().hex
+    marks = {r: f"<asset {token} {i}>" for i, r in enumerate(references)}
     pattern = re.compile(
         "|".join(map(re.escape, sorted(references, key=len, reverse=True)))
     )
@@ -920,8 +923,6 @@ def _bind_assets(
 
     def mark(value: Any) -> Any:
         if isinstance(value, str):
-            if ASSET_OPEN in value or ASSET_CLOSE in value:
-                raise ValueError("text must not contain U+E000 or U+E001")
             if value in marks:
                 return use(value)
             return pattern.sub(lambda m: use(m.group()), value)
@@ -947,7 +948,7 @@ def _bind_assets(
             f"asset {unused[0]!r} is not referenced in the state, instructions, "
             "or criteria"
         )
-    return marked, images
+    return marked, {marks[r]: image for r, image in zip(references, images)}
 
 
 def _view(question: SystemOneQuestion) -> QuestionView:
