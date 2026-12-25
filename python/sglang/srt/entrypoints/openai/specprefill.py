@@ -134,19 +134,23 @@ def _remember(arr, out, src):
 
 
 async def maybe_compress(serving, adapted_request, request):
-    if not URL or not isinstance(adapted_request.text, str) or adapted_request.image_data:
+    # serving_chat dua prompt chu thuan vao engine bang input_ids (text=None), nen nhan ca hai.
+    ids = adapted_request.input_ids
+    co_ids =isinstance(ids, list) and bool(ids) and isinstance(ids[0], int)
+    if not URL or adapted_request.image_data or not (co_ids or isinstance(adapted_request.text, str)):
         return
     kw = request.chat_template_kwargs or {}
     if kw.get("specprefill") is False:
         return
     tok = serving.tokenizer_manager.tokenizer
     # Ước lượng rẻ trước khi tokenize: tiếng Việt khoảng >= 2 ký tự/token.
-    if len(adapted_request.text) < 2 * MIN_LEN:
+    if not co_ids and len(adapted_request.text) < 2 * MIN_LEN:
         logger.info("specprefill: bo qua rid=%s (%d ky tu, ngan)", adapted_request.rid, len(adapted_request.text))
         return
     t0 = time.time()
     # Tokenize 100K token mất vài trăm ms; chạy trong thread để không chặn event loop.
-    ids = await asyncio.to_thread(tok.encode, adapted_request.text, add_special_tokens=False)
+    if not co_ids:
+        ids = await asyncio.to_thread(tok.encode, adapted_request.text, add_special_tokens=False)
     if len(ids) < MIN_LEN or len(ids) <= HEAD + TAIL + CHUNK:
         logger.info("specprefill: bo qua rid=%s (%d token, ngan)", adapted_request.rid, len(ids))
         return
