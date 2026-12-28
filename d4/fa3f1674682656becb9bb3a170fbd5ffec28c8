@@ -1,0 +1,35 @@
+test/manual/misa_1225/args_gemma.txt
+  s_6f3723bc1b30a3::t_98b59c81c25f80 1
+test/manual/misa_1225/args_qwen.txt
+  s_6f3723bc1b30a3::t_215219c3942856 1
+test/manual/misa_1225/cho_sgl.py
+  s_6f3723bc1b30a3::t_eec9434270f418 1-18
+test/manual/misa_1225/fb.py
+  s_6f3723bc1b30a3::t_dd33d20f7cd467 1-31
+test/manual/misa_1225/img_test.py
+  s_6f3723bc1b30a3::t_35dbea506b7343 1-74
+test/manual/misa_1225/setup.sh
+  s_6f3723bc1b30a3::t_979523bccf5b29 1-11
+test/manual/misa_1225/sgl.sh
+  s_6f3723bc1b30a3::t_709e0bf91b5b22 1-9
+test/manual/misa_1225/smoke.py
+  s_6f3723bc1b30a3::t_9b5fb5ebec0f7b 1-116
+test/manual/misa_1225/tao_pod.py
+  s_6f3723bc1b30a3::t_c7aeb47c217a98 1-41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "d4fa3f1674682656becb9bb3a170fbd5ffec28c8",
+  "prompts": {},
+  "sessions": {
+    "s_6f3723bc1b30a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "07f61896-d5e1-429f-bae0-aa2c16d9372b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
