@@ -1,0 +1,19 @@
+python/sglang/srt/entrypoints/systemone/serving.py
+  s_6f3723bc1b30a3::t_8a3849606da1bc 436-453
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "bdeee9925701603d2f6f17b0072dc90bab26d724",
+  "prompts": {},
+  "sessions": {
+    "s_6f3723bc1b30a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "07f61896-d5e1-429f-bae0-aa2c16d9372b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
