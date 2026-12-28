@@ -1,7 +1,7 @@
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
-from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig
+from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig, init_qwen3_vl_sub_configs
 
 
 class Qwen3_5VisionConfig(Qwen3VLVisionConfig):
@@ -18,9 +18,6 @@ class Qwen3_5TextConfig(Qwen3NextConfig):
 
     def __init__(
         self,
-        # Qwen3.5 is dense; only its MoE variant has routed experts. Without this
-        # the count would inherit Qwen3Next's 512 default.
-        num_experts=None,
         **kwargs,
     ):
         # HF Qwen3.5 checkpoints may provide RoPE settings under rope_parameters.
@@ -29,7 +26,7 @@ class Qwen3_5TextConfig(Qwen3NextConfig):
         if kwargs.get("rope_scaling") is None and rope_parameters is not None:
             kwargs["rope_scaling"] = rope_parameters
 
-        super().__init__(num_experts=num_experts, **kwargs)
+        super().__init__(**kwargs)
         if self.rope_scaling is None:
             self.rope_scaling = rope_parameters or {}
 
@@ -95,15 +92,7 @@ class Qwen3_5Config(PretrainedConfig):
         tie_word_embeddings=False,
         **kwargs,
     ):
-        if isinstance(vision_config, dict):
-            self.vision_config = self.sub_configs["vision_config"](**vision_config)
-        elif vision_config is None:
-            self.vision_config = self.sub_configs["vision_config"]()
-
-        if isinstance(text_config, dict):
-            self.text_config = self.sub_configs["text_config"](**text_config)
-        elif text_config is None:
-            self.text_config = self.sub_configs["text_config"]()
+        init_qwen3_vl_sub_configs(self, vision_config, text_config)
 
         self.image_token_id = image_token_id
         self.video_token_id = video_token_id
@@ -122,8 +111,8 @@ class Qwen3_5MoeVisionConfig(Qwen3_5VisionConfig):
 class Qwen3_5MoeTextConfig(Qwen3_5TextConfig):
     model_type = "qwen3_5_moe_text"
 
-    def __init__(self, num_experts=512, **kwargs):
-        super().__init__(num_experts=num_experts, **kwargs)
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
 
 
 # All Moe variant classes need explicit __init__ because the kw_only=True

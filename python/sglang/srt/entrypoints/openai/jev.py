@@ -402,6 +402,8 @@ def eligible(serving, adapted: GenerateReqInput, request) -> Optional[Plan]:
     # -> bat buoc goi tool nen khong phai viec cua jev.
     if request.tools and _che_do_tool(request) is None:
         return None
+    if getattr(request, "_web_tools", None) is not None:  # upstream web-search loop owns these
+        return None
     # r21: anh/video/audio nhan cho MOI model (khuon upstream /v1/decisions: moi cau hoi = prompt + media, radix cache dung
     # chung prefix). Engine tach duoc nhanh (model position 1D) thi 1 luot; khong thi vong nhanh o ngoai gui lai text + media.
     # Model text-only: prompt da tokenize (input_ids). Model multimodal (Qwen3.5/3.8,

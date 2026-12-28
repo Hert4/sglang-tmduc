@@ -1,0 +1,7 @@
+# BuildKit reads <Dockerfile>.dockerignore before the root .dockerignore (an upstream symlink to
+# .gitignore that docker/Dockerfile's local build needs), so this replaces the old ".gitignore = *" hack.
+*
+!python/sglang
+!docker/configs/runai_sitecustomize.py
+**/__pycache__
+**/*.py[cod]

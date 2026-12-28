@@ -1,0 +1,61 @@
+# syntax=docker/dockerfile:1.7
+# sglang-tmduc main1225: upstream nightly 15/12 (2e64d25d, CUDA 13.4.1, torch 2.15.0, py3.12 venv /opt/sglang)
+# + python/sglang of this branch (upstream bd2e0edd77 + MISA) + the python deps that moved in between.
+# The default target only uses COPY --link: the ~40 GB base is never unpacked on the builder.
+# Context: repo root; docker/Dockerfile.misa-1225.dockerignore (BuildKit) keeps it to what is copied here.
+# COPY cannot delete, so files removed upstream since 2e64d25d (and the 0.7.7 flashinfer dist-info) stay
+# in this image; docker/build-misa-1225.sh writes whiteouts for them and needs no docker at all.
+#
+#   docker buildx build -f docker/Dockerfile.misa-1225 -t <img> --push .
+# Optional layers: each is an empty stage unless replaced with --build-context <stage>=<dir>:
+#   flashprefill  dir = flashprefill_sp.tar extracted (FlashPrefillv2@0f8e791 built for torch 2.15.0 / py3.12)
+#   stepquant     dir = misa-services/stepquant-build/src/stepquant (package dir itself, no dist-info)
+#   extra_sp      dir = pip --target output (fla-core, flash-linear-attention, pypdfium2) + flash_qla
+#   specprefill   dir = holds launch_specprefill.sh (PVC copy), lands in /opt/specprefill
+# Smoke import (unpacks the base): --target smoke [--build-arg SMOKE="sglang flashprefill ..."]
+ARG BASE=lmsysorg/sglang:nightly-dev-cu13-20261215-2e64d25d
+ARG SP=/opt/sglang/lib/python3.12/site-packages
+ARG FLASHINFER_VERSION=0.7.8
+
+# FlashInfer moved 0.7.7 -> 0.7.8 between 2e64d25d and bd2e0edd77 (pyproject pin + Dockerfile
+# FLASHINFER_VERSION), and engine.py asserts flashinfer_python >= 0.7.8 for flashinfer backends.
+# cubin and jit-cache must match it (flashinfer refuses a mismatch); same indexes as upstream.
+FROM python:3.12-slim AS deps
+ARG FLASHINFER_VERSION
+# 2e64d25d nightlies build CUDA_VERSION=13.4.1 (.github/workflows/_docker-build-and-publish.yml) -> cu134
+ARG FLASHINFER_CUINDEX=134
+RUN set -eux; pip="pip install --no-cache-dir --no-deps --no-compile --target /deps"; \
+    $pip flashinfer-python==${FLASHINFER_VERSION}; \
+    $pip --index-url https://flashinfer.ai/whl flashinfer-cubin==${FLASHINFER_VERSION}; \
+    $pip --index-url https://flashinfer.ai/whl/cu${FLASHINFER_CUINDEX} flashinfer-jit-cache==${FLASHINFER_VERSION}; \
+    rm -rf /deps/bin
+
+FROM scratch AS flashprefill
+FROM scratch AS stepquant
+FROM scratch AS extra_sp
+FROM scratch AS specprefill
+
+FROM ${BASE} AS misa
+ARG SP
+COPY --link --from=deps /deps/ ${SP}/
+COPY --link --from=flashprefill / ${SP}/
+# Without the stepquant context this leaves an empty stepquant/ dir; sglang only imports it when STEPQUANT_PLAN is set.
+COPY --link --from=stepquant / ${SP}/stepquant/
+COPY --link --from=extra_sp / ${SP}/
+COPY --link --from=specprefill / /opt/specprefill/
+# Overlay, not replace: the base package dir also holds the Rust extension .so files built at 2e64d25d.
+COPY --link python/sglang /sgl-workspace/sglang/python/sglang
+COPY --link docker/configs/runai_sitecustomize.py /opt/runai-shim/sitecustomize.py
+# Run:AI nodes run driver 570; CUDA 13 forward-compat libs ship in the base.
+ENV LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH}" \
+    PYTHONPATH=/opt/runai-shim
+
+FROM misa AS smoke
+ARG SMOKE=sglang
+ARG FLASHINFER_VERSION
+RUN python3 -c "import importlib, sys; from importlib.metadata import version as v; \
+[importlib.import_module(m) for m in sys.argv[1:]]; \
+assert v('flashinfer_python') == '${FLASHINFER_VERSION}', v('flashinfer_python'); print('smoke ok')" ${SMOKE}
+
+# Default target: RUN-free.
+FROM misa

@@ -1,22 +1,32 @@
 import asyncio
 import json
 import math
-from typing import List, Union
+from concurrent.futures import Future
+from copy import deepcopy
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import torch
+from transformers import ProcessorMixin
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
-from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
+from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+    with_exact_gpu_image_preprocess,
+)
+from sglang.srt.multimodal.media_budget import cpu_only_media_tasks
+from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.mrope_rope_index import _glm4v_uses_mrope
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
-from sglang.srt.utils import GLM_MEDIA_CONFIG_KEYS
+from sglang.srt.utils import is_cuda, print_warning_once
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 try:
@@ -29,11 +39,14 @@ try:
 except ImportError:
     Glm5NextForConditionalGeneration = None
 
+_is_cuda = is_cuda()
+
 GLM_VIDEO_DEFAULT_FPS = 2.0
 GLM_VIDEO_DEFAULT_MAX_FRAMES = 2048
 GLM_VIDEO_PATCH_SIZE = 14
 GLM_VIDEO_MERGE_SIZE = 2
 GLM_VIDEO_PATCH_EXPAND_FACTOR = 4
+GLM_VIDEO_FRAME_PIXELS_PER_TOKEN = (GLM_VIDEO_PATCH_SIZE * GLM_VIDEO_MERGE_SIZE) ** 2
 
 
 def _glm_video_metadata(total_num_frames, fps, duration, frames_indices):
@@ -116,6 +129,8 @@ def glm_processor_video_config(processor):
         for key in GLM_MEDIA_CONFIG_KEYS
         if (value := getattr(processor, key, None)) is not None
     }
+    if (max_duration := getattr(processor, "max_duration", None) or 0) > 0:
+        config["_max_duration"] = max_duration
     budget = _glm_processor_resize_budget(processor)
     if budget is not None:
         config["_presize_budget"] = budget
@@ -155,9 +170,94 @@ def _glm_effective_presize_budget(video_config, effective_max_image_tokens):
     return config
 
 
+def _glm_video_budget_ceiling(defaults, key):
+    if defaults.get(key) is not None:
+        return defaults[key]
+    if key == "fps":
+        return GLM_VIDEO_DEFAULT_FPS
+    if key == "max_frames":
+        # HF samplers without max_frames (GLM-4.1V/4.6V) stop at max_duration * fps.
+        if max_duration := defaults.get("_max_duration"):
+            return int(max_duration * defaults.get("fps", GLM_VIDEO_DEFAULT_FPS))
+        return GLM_VIDEO_DEFAULT_MAX_FRAMES
+    return None
+
+
+def _clamp_glm_video_request_config(defaults, request):
+    """Let request knobs lower the deployment budget, never raise it.
+
+    Omitted keys stay unset so an injected max_frames does not bypass the HF sampler.
+    """
+    merged = {**defaults, **request}
+    if defaults.get("max_tokens_per_frame") is not None:
+        merged["_server_max_tokens_per_frame"] = True
+    for key in GLM_MEDIA_CONFIG_KEYS:
+        if key not in request:
+            continue
+        number = float if key == "fps" else int
+        try:
+            value = number(request[key])
+            valid = value > 0 and (number is int or math.isfinite(value))
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        if not valid:
+            raise ValueError(f"GLM video {key} must be a positive finite number")
+        ceiling = _glm_video_budget_ceiling(defaults, key)
+        if ceiling is not None and value > number(ceiling):
+            print_warning_once(
+                f"GLM video request {key} is clamped to the deployment limit "
+                f"{ceiling}; raise it with --mm-process-config."
+            )
+            value = number(ceiling)
+        merged[key] = value
+    return merged
+
+
+def _glm_video_config_for_decode(video_config, frame_count):
+    """Drop a request per-frame cap whose total pixels exceed the shared presize budget.
+
+    ``frame_count`` is the full clip, not a DP shard. A server-configured cap stays.
+    """
+    config = dict(video_config or {})
+    cap = config.get("max_tokens_per_frame")
+    budget = config.get("_presize_budget")
+    if cap is None or not budget or config.get("_server_max_tokens_per_frame"):
+        return config
+    # Per-frame resize counts 28x28 px per token; presize max_pixels spans all frames.
+    frame_pixels = int(cap) * GLM_VIDEO_FRAME_PIXELS_PER_TOKEN
+    if frame_pixels * int(frame_count) > budget["max_pixels"]:
+        config.pop("max_tokens_per_frame", None)
+    return config
+
+
 def _merge_glm_video_configs(default_config, item_configs):
     defaults = dict(default_config or {})
-    return [{**defaults, **dict(config or {})} for config in item_configs]
+    return [
+        _clamp_glm_video_request_config(defaults, dict(config or {}))
+        for config in item_configs
+    ]
+
+
+def _hf_sample_frame_indices(
+    video_processor, total_frames, fps, duration, video_config
+):
+    """Sample indices with the model's own HF processor so behavior tracks the pinned transformers."""
+    if video_config.get("max_frames") is not None:
+        return None
+    sample_frames = getattr(video_processor, "sample_frames", None)
+    if sample_frames is None:
+        return None
+    try:
+        from transformers.video_utils import VideoMetadata
+    except ImportError:
+        return None
+    metadata = VideoMetadata(
+        total_num_frames=int(total_frames),
+        fps=float(fps),
+        duration=float(duration),
+    )
+    indices = sample_frames(metadata, fps=video_config.get("fps"))
+    return [int(index) for index in indices]
 
 
 def glm_sample_frame_indices(
@@ -168,7 +268,7 @@ def glm_sample_frame_indices(
     target_fps=None,
     max_frame_count=None,
 ):
-    """Mirror HF's sequential sampler so EPD stays byte-identical, then preserve temporal pairs."""
+    """Fallback sampler for processors without sample_frames or when max_frames is requested."""
     if total_frames <= 0:
         return []
     target_fps = GLM_VIDEO_DEFAULT_FPS if target_fps is None else float(target_fps)
@@ -228,7 +328,7 @@ def _resize_frames_to_max_tokens(frames, max_tokens_per_frame):
         frames = torch.from_numpy(np.asarray(frames))
     nchw = frames.permute(0, 3, 1, 2)
     _, _, height, width = nchw.shape
-    pixels_per_token = (GLM_VIDEO_PATCH_SIZE * GLM_VIDEO_MERGE_SIZE) ** 2
+    pixels_per_token = GLM_VIDEO_FRAME_PIXELS_PER_TOKEN
     factor = GLM_VIDEO_PATCH_SIZE * GLM_VIDEO_MERGE_SIZE * GLM_VIDEO_PATCH_EXPAND_FACTOR
     max_pixels = max(
         int(max_tokens_per_frame) * pixels_per_token,
@@ -366,11 +466,14 @@ def _pre_resize_frames_for_processor(
     return nchw.permute(0, 2, 3, 1).contiguous()
 
 
-def glm_decode_frames_at(vr, indices, video_config=None):
+def glm_decode_frames_at(vr, indices, video_config=None, budget_frame_count=None):
+    """Decode ``indices`` and resize under the shared token budget."""
     indices = list(indices)
     if not indices:
         return None
-    video_config = video_config or {}
+    if budget_frame_count is None:
+        budget_frame_count = len(indices)
+    video_config = _glm_video_config_for_decode(video_config, budget_frame_count)
     if hasattr(vr, "get_frames_as_tensor"):
         frames = vr.get_frames_as_tensor(indices)
     else:
@@ -383,23 +486,39 @@ def glm_decode_frames_at(vr, indices, video_config=None):
     return frames
 
 
-def glm_sample_and_decode_sync(vr, video_config=None):
+def glm_sample_and_decode_sync(vr, video_config=None, video_processor=None):
     video_config = video_config or {}
     fps = vr.avg_fps
-    duration = len(vr) / fps if fps else 0
-    indices = glm_sample_frame_indices(
-        len(vr),
-        fps,
-        duration,
-        target_fps=video_config.get("fps"),
-        max_frame_count=video_config.get("max_frames"),
+    if not fps or fps <= 0:
+        raise ValueError(f"Cannot determine video fps (avg_fps={fps!r})")
+    duration = len(vr) / fps
+    indices = _hf_sample_frame_indices(
+        video_processor, len(vr), fps, duration, video_config
     )
+    if indices is None:
+        indices = glm_sample_frame_indices(
+            len(vr),
+            fps,
+            duration,
+            target_fps=video_config.get("fps"),
+            max_frame_count=video_config.get("max_frames"),
+        )
+    if not indices:
+        raise ValueError("Video frame sampling produced no frames")
     frames = glm_decode_frames_at(vr, indices, video_config)
     return frames, _glm_video_metadata(len(vr), fps, duration, indices)
 
 
+def _passthrough_video_metadata(video, video_config):
+    num_frames = video.shape[0] if hasattr(video, "shape") else len(video)
+    fps = float(video_config.get("fps") or GLM_VIDEO_DEFAULT_FPS)
+    return _glm_video_metadata(num_frames, fps, num_frames / fps, range(num_frames))
+
+
 class Glm4vImageProcessor(SGLangBaseProcessor):
+    pixel_values_in_model_dtype = True
     smart_rgb_conversion = True
+    generates_input_ids_from_raw_prompt = True
     video_preprocessing_device = "cpu"
     models = [
         m
@@ -414,14 +533,19 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+        if (
+            _is_cuda
+            and not self.disable_fast_image_processor
+            and isinstance(_processor, ProcessorMixin)
+        ):
+            self._processor = with_exact_gpu_image_preprocess(_processor)
+        # Image prompts are encoded in io threads, on a copy:
+        # other threads change `_tokenizer`'s padding between their own calls.
+        self._image_prompt_tokenizer = deepcopy(self._tokenizer)
 
         # GLM-V specific tokens
         self.IMAGE_TOKEN = "<|image|>"
         self.VIDEO_TOKEN = "<|video|>"
-        self.IMAGE_START_TOKEN = "<|begin_of_image|>"
-        self.IMAGE_END_TOKEN = "<|end_of_image|>"
-        self.VIDEO_START_TOKEN = "<|begin_of_video|>"
-        self.VIDEO_END_TOKEN = "<|end_of_video|>"
 
         # Token IDs
         self.IM_TOKEN_ID = hf_config.image_token_id
@@ -433,11 +557,6 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         self.IM_START_TOKEN_ID = self.IMAGE_START_TOKEN_ID
         self.IM_END_TOKEN_ID = self.IMAGE_END_TOKEN_ID
 
-        # Vision config
-        self.IMAGE_FACTOR = 28
-        self.MIN_PIXELS = 112 * 112
-        self.MAX_PIXELS = 30000 * 28 * 28 * 2
-
         self.mm_tokens = MultimodalSpecialTokens(
             image_token=self.IMAGE_TOKEN,
             image_token_id=self.IM_TOKEN_ID,
@@ -446,7 +565,82 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             video_token_id=self.IM_TOKEN_ID,
         ).build(_processor)
 
+    def get_mm_item_offsets(
+        self,
+        input_ids: torch.Tensor,
+        mm_tokens: MultimodalSpecialTokens,
+        modality: Modality,
+    ) -> List[Tuple[int, int]]:
+        """Disambiguate image and video spans sharing ``IM_TOKEN_ID``."""
+        if (
+            modality not in (Modality.IMAGE, Modality.VIDEO)
+            or mm_tokens.image_token_id != mm_tokens.video_token_id
+        ):
+            return super().get_mm_item_offsets(input_ids, mm_tokens, modality)
+
+        all_offsets = self.get_mm_items_offset(input_ids, self.IM_TOKEN_ID)
+        video_ranges = self.get_mm_items_offset_by_pair(
+            input_ids,
+            self.VIDEO_START_TOKEN_ID,
+            self.VIDEO_END_TOKEN_ID,
+        )
+
+        def is_video_offset(offset: Tuple[int, int]) -> bool:
+            start, end = offset
+            return any(
+                video_start <= start and end <= video_end
+                for video_start, video_end in video_ranges
+            )
+
+        if modality == Modality.VIDEO:
+            return [offset for offset in all_offsets if is_video_offset(offset)]
+        return [offset for offset in all_offsets if not is_video_offset(offset)]
+
+    def _encode_image_prompt(self, input_text: str) -> list[int]:
+        return self._image_prompt_tokenizer.encode(
+            input_text,
+            add_special_tokens=not self._prompt_starts_with_added_bos(
+                tokenizer=self._image_prompt_tokenizer, input_text=input_text
+            ),
+        )
+
+    def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
+        kwargs = dict(kwargs)
+        prompt_ids_future: Optional[Future] = kwargs.pop("prompt_ids_future", None)
+        if prompt_ids_future is None or "images" not in kwargs or "videos" in kwargs:
+            return super()._call_processor(
+                processor, input_text, processor_device, kwargs
+            )
+        image_kwargs = dict(kwargs.get("images_kwargs", {}))
+        if "device" in kwargs:
+            image_kwargs["device"] = kwargs["device"]
+        with self._temporary_fast_processor_cuda_pool(processor_device):
+            result = processor.image_processor(
+                images=kwargs["images"], return_tensors="pt", **image_kwargs
+            )
+            self._move_processor_output_to_cpu(result)
+        # HF tokenizes the text with the image token repeated once per merged patch;
+        # it is a special token, so repeating it in the prompt's ids gives equal ids.
+        merge_length = processor.image_processor.merge_size**2
+        counts = (result["image_grid_thw"].prod(-1) // merge_length).tolist()
+        try:
+            input_ids = self._expand_input_ids(
+                original_ids=prompt_ids_future.result(),
+                counts=counts,
+                placeholder_token_id=self.mm_tokens.image_token_id,
+            )
+        except ValueError:
+            return super()._call_processor(
+                processor, input_text, processor_device, kwargs
+            )
+        result["input_ids"] = torch.tensor([input_ids], dtype=torch.long)
+        result["attention_mask"] = torch.ones_like(result["input_ids"])
+        return result
+
     def compute_mrope_positions(self, input_ids, mm_items):
+        if not _glm4v_uses_mrope(self.hf_config):
+            return None, None
+
         image_grid_thw = None
         video_grid_thw = None
         for item in mm_items:
@@ -483,12 +677,38 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         default_video_config.update(self.video_config)
         video_configs = _merge_glm_video_configs(default_video_config, video_configs)
 
-        base_output = await self.load_mm_data(
-            prompt=input_text,
-            image_data=image_data,
-            video_data=video_urls,
-            multimodal_tokens=self.mm_tokens,
-        )
+        # A multi-turn prompt takes tens of milliseconds to tokenize;
+        # do it in a thread while the images are loaded and preprocessed.
+        prompt_ids_future = None
+        if (
+            image_data
+            and not video_urls
+            and isinstance(input_text, str)
+            and not any(self._is_preprocessed_input(item) for item in image_data)
+        ):
+            with cpu_only_media_tasks():
+                prompt_ids_future = self.io_executor.submit(
+                    self._encode_image_prompt, input_text
+                )
+        try:
+            base_output = await self.load_mm_data(
+                prompt=input_text,
+                image_data=image_data,
+                video_data=video_urls,
+                multimodal_tokens=self.mm_tokens,
+            )
+            num_images = sum(item is not None for item in image_data or [])
+            if num_images and not base_output.images:
+                raise ValueError(
+                    f"Received {num_images} image(s), but the prompt has no "
+                    f"{self.IMAGE_TOKEN} placeholder. Check the chat template or "
+                    "input token IDs."
+                )
+        except BaseException:
+            # A failed or cancelled request must not keep its tokenization queued.
+            if prompt_ids_future is not None:
+                prompt_ids_future.cancel()
+            raise
 
         video_metadata = None
         videos_kwargs = None
@@ -514,6 +734,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                             glm_sample_and_decode_sync,
                             video,
                             video_config,
+                            video_processor,
                         )
                     )
                 elif isinstance(video, list) and (
@@ -525,13 +746,23 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                         )
                     )
                 else:
-                    decode_tasks.append(asyncio.sleep(0, result=(video, None)))
+                    decode_tasks.append(
+                        asyncio.sleep(
+                            0,
+                            result=(
+                                video,
+                                _passthrough_video_metadata(video, video_config),
+                            ),
+                        )
+                    )
 
-            videos_processed = await asyncio.gather(*decode_tasks)
-            for video in base_output.videos:
-                close = getattr(video, "close", None)
-                if callable(close):
-                    close()
+            try:
+                videos_processed = await asyncio.gather(*decode_tasks)
+            finally:
+                for video in base_output.videos:
+                    close = getattr(video, "close", None)
+                    if callable(close):
+                        close()
             base_output.videos, metadata = map(list, zip(*videos_processed))
             if metadata and all(item is not None for item in metadata):
                 video_metadata = metadata
@@ -549,20 +780,28 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             if videos_kwargs is not None:
                 processor_video_config.update(videos_kwargs)
             combine_kwargs["processor_video_config"] = processor_video_config
+        if prompt_ids_future is not None:
+            combine_kwargs["prompt_ids_future"] = prompt_ids_future
 
         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
             base_output, self.mm_tokens, **combine_kwargs
         )
 
         input_ids = input_ids.flatten()
-        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
-            input_ids=input_ids.unsqueeze(0),
-            hf_config=self.hf_config,
-            image_grid_thw=getattr(ret, "image_grid_thw", None),
-            video_grid_thw=getattr(ret, "video_grid_thw", None),
-            attention_mask=getattr(ret, "attention_mask", None),
-        )
-        mrope_positions = mrope_positions.squeeze(1)
+        if _glm4v_uses_mrope(self.hf_config):
+            mrope_positions, mrope_position_delta = (
+                MRotaryEmbedding.get_rope_index_glm4v(
+                    input_ids=input_ids.unsqueeze(0),
+                    hf_config=self.hf_config,
+                    image_grid_thw=getattr(ret, "image_grid_thw", None),
+                    video_grid_thw=getattr(ret, "video_grid_thw", None),
+                    attention_mask=getattr(ret, "attention_mask", None),
+                )
+            )
+            mrope_positions = mrope_positions.squeeze(1)
+        else:
+            mrope_positions = None
+            mrope_position_delta = None
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist(),

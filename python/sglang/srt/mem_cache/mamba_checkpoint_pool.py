@@ -48,14 +48,21 @@ lifecycle is owned by the caller via the embedded ``MambaSlotAllocator``.
 from __future__ import annotations
 
 import logging
-from typing import List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.runtime_context import get_exec
 
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
+
 logger = logging.getLogger(__name__)
+
+
+def _empty(shape, dtype, device):
+    return torch.empty(shape, dtype=dtype, device=device)
 
 
 class Int8CheckpointStore:
@@ -90,6 +97,7 @@ class Int8CheckpointStore:
         head_k_dim: int,
         device: str,
         scale_dtype: torch.dtype = torch.bfloat16,
+        alloc: Callable[..., torch.Tensor] = _empty,
         keep: Optional[List[torch.Tensor]] = None,
     ):
         self.num_layers = num_layers
@@ -109,20 +117,26 @@ class Int8CheckpointStore:
             for k in self.keep:
                 self.offsets.append(self.offsets[-1] + k.numel())
             self.num_units = self.offsets[-1]
-            self.qdata = torch.empty(
-                (num_slots, self.num_units, head_v_dim, head_k_dim),
-                dtype=torch.int8, device=device)
-            self.scale = torch.empty(
-                (num_slots, self.num_units, 1, head_k_dim),
-                dtype=scale_dtype, device=device)
+            # Slot axis is dim 0 here, so the ragged store is never VMM-backed
+            # (maybe_init_int8_mamba_checkpoint_pool drops slot_backing with DASC).
+            self.qdata = _empty(
+                (num_slots, self.num_units, head_v_dim, head_k_dim), torch.int8, device
+            )
+            self.scale = _empty(
+                (num_slots, self.num_units, 1, head_k_dim), scale_dtype, device
+            )
         else:
             self.num_units = num_layers * num_heads
-            self.qdata = torch.empty(
+            self.qdata = alloc(
                 (num_layers, num_slots, num_heads, head_v_dim, head_k_dim),
-                dtype=torch.int8, device=device)
-            self.scale = torch.empty(
-                (num_layers, num_slots, num_heads, 1, head_k_dim),
-                dtype=scale_dtype, device=device)
+                torch.int8,
+                device,
+            )
+            self.scale = alloc(
+                (num_layers, num_slots, num_heads, 1, head_k_dim), scale_dtype, device
+            )
+
+    # ---- (de)quant math (also usable standalone for probes/tests) ----
 
     @classmethod
     def quantize(cls, state: torch.Tensor):
@@ -241,11 +255,22 @@ class MambaCheckpointPool:
         conv_dtype: torch.dtype,
         device: str,
         temporal_dtype: Optional[torch.dtype] = None,
+        slot_backing: Optional[SlotStateVmmOwner] = None,
         keep: Optional[List[torch.Tensor]] = None,
     ):
         self.num_slots = num_slots
         self.device = device
         self.keep = keep
+        # With a backing owner, ``num_slots`` is the reservation: two checkpoint
+        # slots per state slot, backed after capture (finalize_slots).
+        self._slot_backing = slot_backing
+        alloc = (
+            _empty
+            if slot_backing is None
+            else lambda shape, dtype, _device: slot_backing.alloc(
+                shape, dtype, slot_dim=1, slot_scale=2, fill=None
+            )
+        )
         self.temporal = Int8CheckpointStore(
             keep=keep,
             num_layers=num_layers,
@@ -259,18 +284,25 @@ class MambaCheckpointPool:
             scale_dtype=(
                 temporal_dtype if temporal_dtype is not None else torch.bfloat16
             ),
+            alloc=alloc,
         )
         # conv windows stay at their native dtype (small); one buffer per conv
         # tensor in the State
         self.conv = [
-            torch.empty(
-                (num_layers, num_slots + 1) + tuple(shape),
-                dtype=conv_dtype,
-                device=device,
-            )
+            alloc((num_layers, num_slots + 1) + tuple(shape), conv_dtype, device)
             for shape in conv_shapes
         ]
         self.allocator = MambaSlotAllocator(size=num_slots, device=device)
+
+    def finalize_slots(self, num_slots: int) -> None:
+        """Serve ``num_slots`` checkpoint slots once the backing owner backed them."""
+        backing = self._slot_backing
+        self.temporal.qdata = backing.live_view(self.temporal.qdata)
+        self.temporal.scale = backing.live_view(self.temporal.scale)
+        self.temporal.num_slots = num_slots + 1
+        self.conv = [backing.live_view(c) for c in self.conv]
+        self.num_slots = num_slots
+        self.allocator.resize(num_slots)
 
     # ---- lifecycle (delegates to the embedded allocator) ----
 
@@ -354,6 +386,7 @@ def maybe_init_int8_mamba_checkpoint_pool(
     cache_params,
     mamba_layer_ids: List[int],
     device: str,
+    slot_backing: Optional[SlotStateVmmOwner] = None,
 ) -> Optional[MambaCheckpointPool]:
     """Build the optional int8 ``MambaCheckpointPool`` when
     ``--enable-int8-mamba-checkpoint`` is set (and a global server-args context
@@ -378,6 +411,10 @@ def maybe_init_int8_mamba_checkpoint_pool(
     GB = 1 << 30
     H, d_v, d_k = cache_params.shape.temporal
     ckpt_size = mamba.int8_mamba_ckpt_size or (2 * mamba_size)
+    # A size following the active pool is backed after capture along with it;
+    # an explicit size is allocated now.
+    if mamba.int8_mamba_ckpt_size:
+        slot_backing = None
     keep = None
     wmax = int(getattr(mamba, "dasc_wmax", 0) or 0)
     if wmax > 0:
@@ -396,6 +433,8 @@ def maybe_init_int8_mamba_checkpoint_pool(
             wmax=wmax,
             device=device,
         )
+    if keep is not None:
+        slot_backing = None  # the ragged DASC store is allocated now
     kwargs = dict(
         num_layers=len(mamba_layer_ids),
         num_slots=ckpt_size,
@@ -423,14 +462,18 @@ def maybe_init_int8_mamba_checkpoint_pool(
         f"pool {mamba_size} slots"
         + (f"; free HBM {free_bytes / GB:.2f}GB" if free_bytes is not None else "")
     )
-    if free_bytes is not None and est["total"] >= free_bytes:
+    if slot_backing is None and free_bytes is not None and est["total"] >= free_bytes:
         raise RuntimeError(
             f"int8 mamba checkpoint pool needs ~{est['total'] / GB:.2f}GB but only "
             f"{free_bytes / GB:.2f}GB HBM is free. Lower --int8-mamba-ckpt-size "
             f"(currently {ckpt_size}) or --mem-fraction-static."
         )
 
-    pool = MambaCheckpointPool(device=device, keep=keep, **kwargs)
+    pool = MambaCheckpointPool(
+        device=device, slot_backing=slot_backing, keep=keep, **kwargs
+    )
+    if slot_backing is not None:
+        return pool
     # NOTE: this pool's HBM is NOT subtracted from the KV-cache budget
     # (max_total_num_tokens); it is allocated from --mem-fraction-static headroom.
     # The estimate check above guards against an oversized pool; accounting it in

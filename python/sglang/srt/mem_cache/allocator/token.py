@@ -74,7 +74,11 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         else:
             self.free_group.append(self._copy_for_free_group(free_index))
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def free_page_ids(self, page_ids: torch.Tensor):
+        # page_size == 1: page ids are token ids.
+        self.free(page_ids)
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return self._kvcache.get_cpu_copy(
             indices,
             mamba_indices=mamba_indices,

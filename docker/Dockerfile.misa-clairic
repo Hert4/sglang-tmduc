@@ -1,0 +1,8 @@
+# syntax=docker/dockerfile:1.7
+# sglang-tmduc cu130-20261208-r2 + Clairic System One server (python -m sglang.srt.entrypoints.clairic_systemone).
+# Context: python/sglang/srt/entrypoints/clairic_systemone.py + clairic_sp/ (pip --target: fla-core, flash-linear-attention, pypdfium2).
+# COPY --link: khong bung image goc.
+ARG BASE
+FROM ${BASE}
+COPY --link python/sglang/srt/entrypoints/clairic_systemone.py /sgl-workspace/sglang/python/sglang/srt/entrypoints/clairic_systemone.py
+COPY --link clairic_sp/ /opt/sglang/lib/python3.12/site-packages/

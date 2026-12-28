@@ -258,7 +258,7 @@ class GenerateSampler(SamplerBase):
     """
     Sample from SGLang's native ``/generate`` endpoint (not the OpenAI-compatible
     API). Sends raw text prompts with `sampling_params`, so it exercises the same
-    path as `bench_serving` rather than the `/v1/completions` wrapper.
+    path as `server_traffic` rather than the `/v1/completions` wrapper.
 
     `base_url` is the OpenAI-style URL the eval harness builds (``.../v1``); the
     trailing ``/v1`` is stripped to reach the server root's ``/generate``.
@@ -436,17 +436,6 @@ HTML_JINJA = """
 <p>Extracted Answer: {{ extracted_answer }}</p>
 <p>Score: {{ score }}</p>
 """
-
-
-def import_load_dataset():
-    try:
-        from datasets import load_dataset
-    except ImportError:
-        raise ImportError(
-            "The 'datasets' package is required for this evaluation. "
-            "Please install it with: pip install datasets"
-        )
-    return load_dataset
 
 
 def format_multichoice_question(row):

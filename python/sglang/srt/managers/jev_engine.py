@@ -63,6 +63,12 @@ def _nhanh(req) -> Any:
 def ghi(sched, recv_req) -> None:
     cp = getattr(recv_req.sampling_params, "custom_params", None)
     if isinstance(cp, dict) and (KHOA in cp or "jev_cuts" in cp):
+        # r26 (10/11): model lai mamba (Qwen3.5, is_hybrid_ssm) thi KHONG tach nhanh. Nhanh chi muon duoc KV attention
+        # cua goc, khong muon duoc state mamba o cuoi prompt (dap an sai: x_label_mass 0,1-0,47), va tha() khong tra
+        # slot mamba cua nhanh -> ro, check idle strict lam scheduler chet (prod misa-jev9b-api sap 2 lan vi
+        # /v1/systemone). Goc tra ve khong co jev_nhanh; systemone / jev.py tu cham tung cau qua radix cache.
+        if getattr(sched, "is_hybrid_ssm", False):
+            return
         # ponytail: goc bi huy khi con trong hang doi thi khong bao gio duoc pop; bo ban cu nhat.
         if len(_RECV) >= 4096:
             _RECV.pop(next(iter(_RECV)))
@@ -76,6 +82,12 @@ def ghi(sched, recv_req) -> None:
 
 def _tao(sched, req, recv, nhanh) -> List[Any]:
     """Tao cac Req nhanh (chua vao hang doi). [] = khong tao duoc."""
+    # port v0.5.23: Req bo prefix_indices/extend_range (prefix gio la prefix_len + hang req_to_token),
+    # nen chen nhanh vao batch chua port. Tra [] -> goc khong co jev_nhanh, jev.py chay nhanh o ngoai (r6).
+    # ponytail: JEV_ENGINE=1 tam thoi = duong ngoai; port that khi test duoc tren GPU.
+    if not hasattr(req, "prefix_indices"):
+        _ghi_mot("jev_engine: tach nhanh trong scheduler chua port sang v0.5.23, nhanh chay o ngoai")
+        return []
     topk = int(req.sampling_params.custom_params.get("jev_topk", 400))
     dev = sched.req_to_token_pool.req_to_token.device
     p = req.prefix_indices.to(dev)
@@ -135,7 +147,7 @@ def them(sched, can_run_list: List[Any], adder) -> List[Any]:
         if req.rid not in _RECV:
             continue
         L = len(req.origin_input_ids)
-        if req is sched.chunked_req or req.extend_range.end != L:
+        if req is sched.chunked_req or req.extend_end != L:
             continue  # prompt chua nap xong trong luot nay: doi chunk cuoi
         recv = _RECV.pop(req.rid)
         nhanh = _nhanh(req)
@@ -149,7 +161,7 @@ def them(sched, can_run_list: List[Any], adder) -> List[Any]:
             # (128 dong thoi: 50 vs 80 req/s) nen khong dung.
             # KHONG dat skip_radix_cache_insert cho request nao: bi chia chunk thi sglang mat KV chunk truoc (ro KV,
             # server dung). Day moi la nguyen nhan sap 24/09 (r11 dat co nay cho nhanh duong ngoai).
-            or len(req.prefix_indices) > min(L for _, L in nhanh)
+            or req.prefix_len > min(L for _, L in nhanh)
             or req.output_ids
             # r19: goc co anh van tach: nhanh chi tinh hau to (token van ban), phan prompt gom token anh muon KV cua goc
             # r20: tru model M-RoPE (Qwen-VL...): vi tri nhanh khong phai len(goc)+j -> khong tach, jev.py ve duong thuong
@@ -163,8 +175,8 @@ def them(sched, can_run_list: List[Any], adder) -> List[Any]:
         # ponytail: moi nhanh giu 1 req slot + (hau to + 1 token decode du cua overlap + 1 trang).
         can = sum(len(ids) - L + 2 + getattr(sched, "page_size", 1) for ids, L in nhanh)
         rem = adder.rem_total_tokens
-        if adder.is_hybrid_swa:
-            rem = min(rem, adder.rem_swa_tokens)
+        if sched.token_to_kv_pool_allocator.has_window_pool:
+            rem = min(rem, adder.memory_budget.remaining_window_tokens)
         if adder.rem_chunk_tokens is not None:  # khong vuot chunked_prefill_size (graph prefill / buffer)
             # JEV_CHUNK_SLACK: nhanh duoc vuot chunk toi da chung nay token (batch vuot co graph thi chay eager,
             # model_runner.can_run_graph). Mac dinh 0 = nhu cu. KV that van chan boi rem_total_tokens o tren.
@@ -197,9 +209,19 @@ def _mo_mis() -> None:
     P = lrp.SchedulerLogprobResultProcessor
     if getattr(P, "_jev_mis_va", False):
         return
-    goc_is = P._is_multi_item_scoring
-    # chi True khi init_new DA bat MIS cho batch do (_jev_mis_ok); gan co ma batch khong di MIS -> lech so phan tu, assert chet
-    P._is_multi_item_scoring = lambda self, req: (getattr(req, "_jev_mis_ok", False) and req.multi_item_delimiter_indices is not None) or goc_is(self, req)
+    goc_pos = P._scoring_positions
+    # chi khi init_new DA bat MIS cho batch do (_jev_mis_ok); gan co ma batch khong di MIS -> lech so phan tu, assert chet
+    # port v0.5.23: _is_multi_item_scoring -> _scoring_positions (tra chi so cho cat hoac None)
+    def _scoring_positions(self, req):
+        if (
+            getattr(req, "_jev_mis_ok", False)
+            and req.is_prefill_only
+            and req.token_indices_to_pool is None
+            and req.multi_item_delimiter_indices is not None
+        ):
+            return req.multi_item_delimiter_indices
+        return goc_pos(self, req)
+    P._scoring_positions = _scoring_positions
     goc_init = fbi.ForwardBatch.init_new.__func__
 
     def init_new(cls, batch, *a, **k):
@@ -230,23 +252,25 @@ def _mo_mis() -> None:
     from sglang.srt.managers.scheduler_components import batch_result_processor as brp
     goc_move = brp.SchedulerBatchResultProcessor.move_logprobs_to_cpu
 
-    def move_logprobs_to_cpu(self, *, batch, logits_output):
+    def _wrap_lists(logits_output):
         for k in ("next_token_token_ids_logprobs_val", "next_token_top_logprobs_val", "next_token_top_logprobs_idx"):
             v = getattr(logits_output, k, None)
             if v and any(isinstance(x, list) for x in v):
                 setattr(logits_output, k, [_L(x) if isinstance(x, list) else x for x in v])
-        return goc_move(self, batch=batch, logits_output=logits_output)
+
+    # Pass every other argument through untouched: upstream keeps adding keyword arguments to these methods
+    # (e.g. still_in_batch_rows), and a fixed signature here kills the scheduler on the first decode.
+    def move_logprobs_to_cpu(self, *a, **kw):
+        _wrap_lists(kw.get("logits_output"))
+        return goc_move(self, *a, **kw)
     brp.SchedulerBatchResultProcessor.move_logprobs_to_cpu = move_logprobs_to_cpu
     # Cung loi o duong DECODE (_normalize_decode_outputs): overlap dua req jev vao batch decode cung req thuong.
     # Day cung la nghi pham vu token_ids_logprob lam sap pod 17/09.
     goc_norm = brp.SchedulerBatchResultProcessor._normalize_decode_outputs
 
-    def _normalize_decode_outputs(self, *, batch, result, logits_output, next_token_ids):
-        for k in ("next_token_token_ids_logprobs_val", "next_token_top_logprobs_val", "next_token_top_logprobs_idx"):
-            v = getattr(logits_output, k, None)
-            if v and any(isinstance(x, list) for x in v):
-                setattr(logits_output, k, [_L(x) if isinstance(x, list) else x for x in v])
-        return goc_norm(self, batch=batch, result=result, logits_output=logits_output, next_token_ids=next_token_ids)
+    def _normalize_decode_outputs(self, *a, **kw):
+        _wrap_lists(kw.get("logits_output"))
+        return goc_norm(self, *a, **kw)
     brp.SchedulerBatchResultProcessor._normalize_decode_outputs = _normalize_decode_outputs
     P._jev_mis_va = True
 
@@ -267,8 +291,7 @@ def _gan_mis(batch) -> None:
         cp = getattr(r.sampling_params, "custom_params", None)
         if not (isinstance(cp, dict) and "jev_doc" in cp and r.return_logprob and r.is_prefill_only):
             continue
-        er = getattr(r, "extend_range", None)
-        a, b = (er.start, er.end) if er is not None else (len(r.prefix_indices), len(r.prefix_indices) + r.extend_input_len)
+        a, b = r.prefix_len, r.extend_end  # port v0.5.23: extend_range -> [prefix_len, extend_end)
         rel = [x - a for x in cp["jev_doc"]]
         if rel and all(1 <= x < b - a for x in rel):  # bi chia chunk ma cho cat nam ngoai chunk -> duong thuong
             r.multi_item_delimiter_indices = rel

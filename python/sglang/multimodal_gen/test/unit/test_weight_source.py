@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-from sglang.multimodal_gen.runtime.weights.source import (
+from sglang.multimodal_gen.runtime.loader.weights.source import (
     NoSafetensorsWeightsError,
     is_explicit_weight_file_reference,
     materialize_weight,
@@ -82,7 +82,7 @@ def test_resolve_remote_inventory_pins_revision_and_filters_subfolder():
     )
 
     with patch(
-        "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info",
+        "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info",
         return_value=model_info,
     ):
         inventory = resolve_weight_inventory(source)
@@ -141,6 +141,44 @@ def test_safetensors_weight_set_rejects_unindexed_variants(tmp_path):
 
     with pytest.raises(ValueError, match="without an index"):
         resolve_safetensors_weight_set(str(tmp_path))
+
+
+def test_safetensors_weight_set_prefers_canonical_precision_family(tmp_path):
+    canonical = tmp_path / "model.safetensors"
+    canonical.write_bytes(b"canonical")
+    (tmp_path / "model.fp16.safetensors").write_bytes(b"fp16")
+
+    resolved = resolve_safetensors_weight_set(str(tmp_path))
+
+    assert resolved.selected_files == (canonical.name,)
+
+
+def test_explicit_precision_variant_overrides_canonical_fallback(tmp_path):
+    (tmp_path / "model.safetensors").write_bytes(b"canonical")
+    variant = tmp_path / "model.fp16.safetensors"
+    variant.write_bytes(b"fp16")
+
+    resolved = resolve_safetensors_weight_set(str(tmp_path), weight_name=variant.name)
+
+    assert resolved.selected_files == (variant.name,)
+
+
+def test_safetensors_weight_set_prefers_canonical_precision_index(tmp_path):
+    canonical = tmp_path / "model.safetensors"
+    variant = tmp_path / "model.fp16.safetensors"
+    canonical.write_bytes(b"canonical")
+    variant.write_bytes(b"fp16")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        '{"weight_map":{"weight":"model.safetensors"}}'
+    )
+    (tmp_path / "model.fp16.safetensors.index.json").write_text(
+        '{"weight_map":{"weight":"model.fp16.safetensors"}}'
+    )
+
+    resolved = resolve_safetensors_weight_set(str(tmp_path))
+
+    assert resolved.index_file == "model.safetensors.index.json"
+    assert resolved.selected_files == (canonical.name,)
 
 
 def test_safetensors_index_rejects_non_weight_shard(tmp_path):
@@ -212,11 +250,11 @@ def test_remote_safetensors_shards_use_one_pinned_revision(tmp_path):
 
     with (
         patch(
-            "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info",
+            "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info",
             return_value=model_info,
         ),
         patch(
-            "sglang.multimodal_gen.runtime.weights.source.hf_hub_download",
+            "sglang.multimodal_gen.runtime.loader.weights.source.hf_hub_download",
             side_effect=download,
         ) as hub_download,
     ):

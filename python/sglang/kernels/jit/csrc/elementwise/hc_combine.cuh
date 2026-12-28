@@ -61,9 +61,7 @@ __global__ __launch_bounds__(256) void hc_combine_kernel(const HcCombineParams _
 
   PDLWaitPrimary<kUsePDL>();
 
-  // Phase 1: gate values a_c = 2 * sigmoid(dot(N[m, :], W[c, :]) / HC), fp32.
-  // Each thread accumulates its kVecsPerThread strided vectors against all
-  // kHcCount weight rows, then the partials are reduced across the CTA.
+  // Phase 1: gate values a_c, accumulated in fp32 and reduced across the CTA.
   Storage n_vec[kVecsPerThread];
 #pragma unroll
   for (uint32_t j = 0; j < kVecsPerThread; ++j) {
@@ -160,7 +158,7 @@ struct HcCombineKernel {
     using namespace host;
     auto M = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
 
     TensorMatcher({M, kHiddenSize})  // block_output
         .with_dtype<DType>()
@@ -351,7 +349,7 @@ struct HcCombineSplitKernel {
     using namespace hc_combine_split_detail;
     auto M = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
 
     TensorMatcher({M, kHiddenSize}).with_dtype<DType>().with_device(device).verify(block_output);
     TensorMatcher({M, kHcCount * kHiddenSize})

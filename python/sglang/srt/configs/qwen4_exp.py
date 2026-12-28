@@ -1,3 +1,6 @@
+import copy
+from typing import Optional
+
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
@@ -16,6 +19,8 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
     model_type = "qwen4_exp_text"
     base_config_key = "text_config"
     keys_to_ignore_at_inference = ["past_key_values"]
+    # ModelConfig sizes the speculative hidden width off the DSV4 mHC name.
+    attribute_map = {"hc_mult": "hc_count"}
 
     def __init__(
         self,
@@ -29,17 +34,19 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         ngram_vocab_size_base=20000000,
         make_ngram_vocab_size_divisible_by=128,
         ple_offload_embedding=False,
+        ple_offload_backend="pinned",
+        ple_offload_dir=None,
         ple_embedding_dtype=None,
         index_share_for_mtp_iteration=True,
+        source_model_type=None,
         rope_parameters=None,
         layer_types=None,
         **kwargs,
     ):
         if hc_count <= 1:
             raise ValueError(f"Qwen4-Exp requires hc_count > 1, got {hc_count}.")
-        # Qwen3.5/Qwen4-Exp checkpoints may provide RoPE settings under
-        # rope_parameters. Normalize it before parent init so Qwen3Next shared
-        # config logic sees the expected rope_scaling and rope_theta fields.
+        # Newer checkpoints spell rope_scaling/rope_theta as rope_parameters;
+        # Qwen3NextConfig.__init__ only reads the old names.
         if rope_parameters is not None:
             if kwargs.get("rope_scaling") is None:
                 kwargs["rope_scaling"] = rope_parameters
@@ -57,9 +64,6 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
             self.rope_scaling = rope_parameters or {}
         self.rope_parameters = rope_parameters or self.rope_scaling
         self.hc_count = hc_count
-        # ModelConfig sizes the speculative hidden width off `hc_mult`
-        # (the DeepSeek-V4 mHC field); Qwen4-Exp spells it `hc_count`.
-        self.hc_mult = hc_count
         self.hc_lowrank = hc_lowrank
         self.layer_types = layer_types
         self.ple_layer_ids = ple_layer_ids or []
@@ -70,12 +74,15 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         self.ngram_vocab_size_base = ngram_vocab_size_base
         self.make_ngram_vocab_size_divisible_by = make_ngram_vocab_size_divisible_by
         self.ple_offload_embedding = ple_offload_embedding
+        # Host storage for the offloaded table: "pinned" or "file" (a sparse
+        # file-backed mmap for unified-memory devices); see --ple-offload-backend.
+        self.ple_offload_backend = ple_offload_backend
+        self.ple_offload_dir = ple_offload_dir
         # "float8_e4m3fn" keeps fp8 PLE tables fp8-resident; text_config-scoped.
         self.ple_embedding_dtype = ple_embedding_dtype
-        # MTP draft decode steps reuse the draft-extend indexer selection
-        # (GLM-5.2 IndexShare); default on for Qwen4-Exp, checkpoint config
-        # or --json-model-override-args can disable it.
+        # Draft decode steps reuse the draft-extend indexer top-k (IndexShare).
         self.index_share_for_mtp_iteration = index_share_for_mtp_iteration
+        self.source_model_type = source_model_type
 
     @property
     def layers_block_type(self):
@@ -83,7 +90,8 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
             return [
                 (
                     "attention"
-                    if layer_type in ("full_attention", "qwen_sparse_attention")
+                    if layer_type
+                    in ("full_attention", "qwen_sparse_attention", "indexed_attention")
                     else layer_type
                 )
                 for layer_type in self.layer_types
@@ -167,3 +175,51 @@ class Qwen4ExpConfig(PretrainedConfig):
             self.text_config, "rope_parameters", {}
         )
         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
+
+
+class _Qwen4ConfigAlias(Qwen4ExpConfig):
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        normalized = normalize_qwen4_config_dict(
+            {**config_dict, "model_type": cls.model_type}
+        )
+        return Qwen4ExpConfig.from_dict(normalized, **kwargs)
+
+
+class Qwen4MoeConfig(_Qwen4ConfigAlias):
+    model_type = "qwen4_moe"
+
+
+class Qwen4Config(_Qwen4ConfigAlias):
+    model_type = "qwen4"
+
+
+QWEN4_MODEL_TYPES = (Qwen4MoeConfig.model_type, Qwen4Config.model_type)
+_QWEN4_ARCHITECTURES = {
+    "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
+    "Qwen4ForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
+}
+
+
+def normalize_qwen4_config_dict(config_dict: dict) -> Optional[dict]:
+    model_type = config_dict.get("model_type")
+    if model_type not in QWEN4_MODEL_TYPES:
+        return None
+    normalized = copy.deepcopy(config_dict)
+    normalized["model_type"] = Qwen4ExpConfig.model_type
+    normalized["architectures"] = [
+        _QWEN4_ARCHITECTURES.get(arch, arch)
+        for arch in normalized.get("architectures") or []
+    ]
+    text_config = normalized.get("text_config")
+    if isinstance(text_config, dict):
+        text_config["model_type"] = Qwen4ExpTextConfig.model_type
+    else:
+        text_config = normalized
+    text_config["source_model_type"] = model_type
+    if model_type == "qwen4" and not text_config.get("num_experts"):
+        text_config["num_experts"] = None
+    vision_config = normalized.get("vision_config")
+    if isinstance(vision_config, dict):
+        vision_config["model_type"] = Qwen4ExpVisionConfig.model_type
+    return normalized

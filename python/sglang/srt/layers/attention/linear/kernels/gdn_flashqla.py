@@ -102,10 +102,10 @@ class FlashQLAGDNKernel(TritonGDNKernel):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
-        track_needs_h: bool = False,
         **kwargs,
     ) -> tuple:
-        if self._should_fall_back(q):
+        # The fp32 track snapshot (batch-invariant mode) is filled by Triton only.
+        if self._should_fall_back(q) or kwargs.get("track_state") is not None:
             return super().extend(
                 q,
                 k,
@@ -118,7 +118,7 @@ class FlashQLAGDNKernel(TritonGDNKernel):
                 **kwargs,
             )
 
-        if track_needs_h:
+        if kwargs.get("needs_track_state"):
             # extra_buffer can mid-chunk states: dung API tang thap output_h=True.
             # h tra ve dung layout/granularity cua fork (probe 31/07) nen dua
             # thang cho _track_mamba_state_extend, khong can map.

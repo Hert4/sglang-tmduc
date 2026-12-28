@@ -163,7 +163,7 @@ def _hotcold_cls():
             self.last_kind = kind
             return sel
 
-        def free(self, free_index):
+        def free(self, free_index, *, owned=False):
             if free_index.numel() == 0:
                 return
             free_index = free_index.to(self.free_slots.dtype)
@@ -207,6 +207,69 @@ def alloc_active(al, need_total):
     al._drain()
     kind = "hot" if al.free_hot >= need_total else "cold" if al.free_cold >= need_total else None
     return al.alloc(1, kind=kind)
+
+
+hotcold = _hotcold  # public name for StateStorage (sglang >= 2026-11 slot storage)
+
+
+def alloc_active_batch(al, count, need_total):
+    """count new requests' own slots, each picked like alloc_active; None (nothing kept) if any fails.
+    Upstream now takes every own slot of a batch before any tracking slot, so each pick reserves the
+    need_total - 1 tracking slots of its kind for later; the old per-request order did that implicitly."""
+    if not _hotcold(al):
+        return al.alloc(count)
+    got, res_hot, res_cold = [], 0, 0
+    for _ in range(count):
+        al._drain()
+        hot_left, cold_left = al.free_hot - res_hot, al.free_cold - res_cold
+        kind = "hot" if hot_left >= need_total else "cold" if cold_left >= need_total else None
+        mid = al.alloc(1, kind=kind)
+        if mid is None:
+            if got:
+                al.free(torch.cat(got))
+            return None
+        got.append(mid)
+        if kind == "hot":
+            res_hot += need_total - 1
+        elif kind == "cold":
+            res_cold += need_total - 1
+    return torch.cat(got)
+
+
+def alloc_acquire(al, needing, untracked, per_request, need_total):
+    """StateStorage.acquire's single allocation under hot/cold: [own slots of `needing`...,
+    per_request tracking slots for each of `untracked`...], each tracking group of the kind of
+    its request's own slot. None (nothing kept) if any part fails."""
+    got = []
+    own = {}
+    if needing:
+        mids = alloc_active_batch(al, len(needing), need_total)
+        if mids is None:
+            return None
+        got.append(mids)
+        own = {id(req): mid for req, mid in zip(needing, mids)}
+    for req in untracked:
+        mid = own.get(id(req), req.kv.mamba_pool_idx)
+        kind = "hot" if int(mid) <= al.n_hot else "cold"
+        slots = al.alloc(per_request, kind=kind)
+        if slots is None:
+            slots = al._do_alloc(per_request)
+            if slots is None:
+                if got:
+                    al.free(torch.cat(got))
+                return None
+            if al.last_kind != kind:
+                req._sq_mixed = True
+        got.append(slots)
+    return torch.cat(got) if got else None
+
+
+def take_state_slot_like(storage, sub_pool, req=None):
+    """One state slot for req from a KV storage, same kind as its own slot under STEPQuant."""
+    al = getattr(getattr(storage, "_allocator", None), "state_slots", None)
+    if al is not None and _hotcold(al):
+        return alloc_like(al, 1, req)
+    return storage.take_state_slots(sub_pool, 1)
 
 
 def alloc_like(al, n, req=None):
@@ -474,7 +537,7 @@ def per_slot_bytes(cache_params) -> int:
     rt = _runtime()
     from stepquant.kernels.format_pool import format_layout
     from stepquant.kernels.pool import packed_layout
-    from sglang.srt.distributed import get_tensor_model_parallel_world_size
+    from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_world_size
 
     heads, values, keys = cache_params.shape.temporal
     conv = sum(math.prod(s) for s in cache_params.shape.conv) * cache_params.dtype.conv.itemsize
@@ -544,9 +607,12 @@ def defer(pools):
 
 
 def wrap_graph(graph, tasks):
+    # Every CUDA graph capture calls this; only stepquant runs (tasks from defer) need the package.
+    if not tasks:
+        return graph
     from stepquant.kernels.writeback import WritebackGraph
 
-    return WritebackGraph(graph, tasks, joined=True) if tasks else graph
+    return WritebackGraph(graph, tasks, joined=True)
 
 
 def validate(server_args):
@@ -555,7 +621,10 @@ def validate(server_args):
         return
     g = lambda name, default=None: getattr(server_args, name, default)
     bad = []
-    if callable(g("enable_mamba_extra_buffer_lazy")) and server_args.enable_mamba_extra_buffer_lazy():
+    # Resolved values live in the config bags, not on the raw ServerArgs.
+    from sglang.srt.runtime_context import get_exec, get_parallel
+
+    if get_exec().mamba.enable_mamba_extra_buffer_lazy:
         bad.append("extra_buffer_lazy mamba radix strategy (use extra_buffer or no_buffer)")
     if g("speculative_algorithm"):
         bad.append("speculative decoding")
@@ -571,7 +640,7 @@ def validate(server_args):
         bad.append("PD disaggregation")
     if (g("pp_size", 1) or 1) > 1:
         bad.append("pipeline parallel")
-    if g("enable_dp_attention"):
+    if get_parallel().attn_dp_size > 1:
         bad.append("DP attention")
     if int(g("dasc_wmax", 0) or 0) > 0:
         bad.append("DASC (--dasc-wmax)")
