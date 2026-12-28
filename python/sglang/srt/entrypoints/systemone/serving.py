@@ -433,19 +433,24 @@ class SystemOneServing(OpenAIServingDecisions):
     ) -> _Encodes:
         """Prompt and label ids for each question, in request order."""
         if self.question_encoder is not None:
-            for question_id, view in zip(request.questions, views):
-                if view.kind == "score":
-                    try:
-                        _check_legend(question_id, view)
-                    except ValueError as error:
-                        raise ValueError(
-                            f"question {question_id!r}: {error}"
-                        ) from error
-            return self.question_encoder.encode_questions(
-                request.state,
-                request.questions,
-                self._chat_template_kwargs(request.chat_template_kwargs),
-            )
+            # Lazy like upstream, but in an inner generator: a yield in this function
+            # would turn the _Encodes return below into an empty generator.
+            def encoded():
+                for question_id, view in zip(request.questions, views):
+                    if view.kind == "score":
+                        try:
+                            _check_legend(question_id, view)
+                        except ValueError as error:
+                            raise ValueError(
+                                f"question {question_id!r}: {error}"
+                            ) from error
+                yield from self.question_encoder.encode_questions(
+                    request.state,
+                    request.questions,
+                    self._chat_template_kwargs(request.chat_template_kwargs),
+                )
+
+            return encoded()
         text = render_text(request.state)
         chat_template_kwargs = self._chat_template_kwargs(request.chat_template_kwargs)
         pair_labels = None
