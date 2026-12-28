@@ -619,7 +619,7 @@ class SystemOneServing(OpenAIServingDecisions):
             first_draft=first_draft,
         )
         answer_ids, _ = _answer_ids(layout, first_draft)
-        context_len = self.tokenizer_manager.context_len
+        context_len = self.tokenizer_manager.model_config.context_len
         if len(prompt_ids) + len(answer_ids) >= context_len:
             raise ValueError(
                 f"the prompt and answer lines have {len(prompt_ids) + len(answer_ids)} "
