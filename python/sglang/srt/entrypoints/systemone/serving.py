@@ -749,8 +749,11 @@ class SystemOneServing(OpenAIServingDecisions):
                 prompts, label_token_ids, image_data = (list(x) for x in zip(*encoded))
             else:
                 prompts, label_token_ids, image_data = await _encode_all(adapted_request)
+            # Branch reads need the scheduler side of jev_engine, opt-in like chat JEV.
+            # Off, upstream's custom_params check rejects the nested jev_suffixes with a 400.
             if (
-                request.x_scoring is None
+                os.environ.get("JEV_ENGINE") == "1"
+                and request.x_scoring is None
                 and self.decision_config is None
                 and len(prompts) > 1
                 and not any(image_data)
