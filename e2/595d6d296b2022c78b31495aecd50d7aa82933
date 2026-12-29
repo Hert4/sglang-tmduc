@@ -1,0 +1,21 @@
+python/sglang/srt/arg_groups/model_hook.py
+  s_eac91d2afb5138::t_1a0d89c3d5d924 1008-1032,1037,1042-1044
+python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+  s_eac91d2afb5138::t_cf1d5576aeb81f 1654-1655,1657-1661,2556-2561
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "e2595d6d296b2022c78b31495aecd50d7aa82933",
+  "prompts": {},
+  "sessions": {
+    "s_eac91d2afb5138": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1ddfeb4e-a808-4a85-bab1-037291e30ad7",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
