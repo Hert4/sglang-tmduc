@@ -1651,8 +1651,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             batch_size, num_tokens, prefix_lens, contains_mm_inputs
         ):
             return False
+        # Qwen4 replays image batches only without speculative decoding: its
+        # draft runner is text-only (upstream #46329).
         if contains_mm_inputs and (
-            self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft
+            self._qwen_bcg_mtp_draft
+            or (
+                self._qwen_bcg_hc_sidechannel
+                and self.model_runner.spec_algorithm.is_speculative()
+            )
         ):
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
@@ -2547,6 +2553,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 self.capture_return_pooled_hidden_states
                 or forward_batch.return_pooled_hidden_states
             ),
+            # The outer tail runs eagerly on the replayed hidden states, so the
+            # per-request prefill-only readout metadata it consumes must survive
+            # the field-by-field rebuild: joint schema layouts and setwise pool
+            # positions.
+            token_indices_to_pool=forward_batch.token_indices_to_pool,
+            decision_layouts=forward_batch.decision_layouts,
             max_seq_len_override=self.max_context_size,
         )
         forward_batch.iteration_ids.bind_replay(
