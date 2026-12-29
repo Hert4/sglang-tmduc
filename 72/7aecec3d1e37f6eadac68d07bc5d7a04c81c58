@@ -1,0 +1,21 @@
+python/sglang/srt/observability/request_logger.py
+  s_eac91d2afb5138::t_6fe6bbee48a98b 215-217
+test/registered/unit/observability/test_request_logger_multimodal.py
+  s_eac91d2afb5138::t_7b30672c51af2a 9,130-138
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "727aecec3d1e37f6eadac68d07bc5d7a04c81c58",
+  "prompts": {},
+  "sessions": {
+    "s_eac91d2afb5138": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1ddfeb4e-a808-4a85-bab1-037291e30ad7",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "tmduc3 <tmduc3@rd.misa.com.vn>"
+    }
+  }
+}
