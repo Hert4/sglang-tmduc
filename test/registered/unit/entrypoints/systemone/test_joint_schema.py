@@ -241,6 +241,28 @@ class TestJointSchemaAnswers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.body)["usage"]["input_tokens"], 4090)
 
+    async def test_assets_become_leading_images_named_by_position(self):
+        manager = HeadManager(self.tokenizer)
+        pngs = [_png_bytes(224, 224), _png_bytes(448, 224)]
+        assets = {
+            name: {"format": "png", "data_base64": base64.b64encode(data).decode()}
+            for name, data in zip(["ref-a", "ref-b"], pngs)
+        }
+        question = {"type": "noul", "instructions": "Does ref-b match ref-a?"}
+        response = await _handler(manager).handle_request(
+            SystemOneRequest(
+                model="m", state={"q": "ref-a"}, assets=assets, questions={"x": question}
+            ),
+            None,
+        )
+        self.assertEqual(response.status_code, 200)
+        (sent,) = manager.requests
+        urls = [image.url for image in sent.image_data]
+        self.assertEqual([base64.b64decode(u.split(",", 1)[1]) for u in urls], pngs)
+        prompt = self.tokenizer.decode(sent.input_ids)
+        self.assertIn("Does image 2 match image 1?", prompt)
+        self.assertNotIn("ref-", prompt)
+
 
 class TestJointSchemaAdmission(CustomTestCase):
     def setUp(self):

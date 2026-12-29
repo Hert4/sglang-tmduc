@@ -11,7 +11,7 @@ import re
 import string
 import uuid
 from io import BytesIO
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 import msgspec
@@ -213,12 +213,11 @@ class SystemOneServing(OpenAIServingDecisions):
                 f"model names the LoRA adapter {adapter!r}, which {route} "
                 "does not support"
             )
-        if request.assets:
-            return (
-                f"{route} assets are not supported by this checkpoint's head, "
-                "which places images ahead of the prompt; send images instead"
-            )
-        if request.images and self.tokenizer_manager.mm_processor is None:
+        if request.assets and self.joint_head_config is None:
+            return f"{route} assets are not supported by this checkpoint's head"
+        if request.assets and request.images:
+            return f"{route} takes images or assets, not both"
+        if (request.images or request.assets) and self.tokenizer_manager.mm_processor is None:
             return f"{route} images require a model served with multimodal input"
         if request.chat_template_kwargs:
             return (
@@ -238,6 +237,7 @@ class SystemOneServing(OpenAIServingDecisions):
     ]:
         views = [_view(question) for question in request.questions.values()]
         if self.joint_head_config is not None:
+            request = _assets_as_images(request)
             return self._joint_schema_request(request, views), (request, views)
         if self.pointer_head is not None:
             return self._pointer_request(request, views), (request, views)
@@ -901,11 +901,21 @@ def _asset_image(reference: str, asset) -> ChatCompletionMessageContentImageURL:
     )
 
 
+def _assets_as_images(request: SystemOneRequest) -> SystemOneRequest:
+    """The request for a head whose prompt takes every image ahead of the text:
+    assets become images in the order sent, and a reference reads "image N"."""
+    if not request.assets:
+        return request
+    marked, images = _bind_assets(request, lambda i: f"image {i + 1}")
+    return marked.model_copy(update={"images": list(images.values()), "assets": {}})
+
+
 def _bind_assets(
     request: SystemOneRequest,
+    name: Optional[Callable[[int], str]] = None,
 ) -> Tuple[SystemOneRequest, Dict[str, ChatCompletionMessageContentImageURL]]:
     """A copy of the request with each asset reference replaced by its mark, and
-    the image of each mark.
+    the image of each mark. ``name`` gives the mark of the i-th asset.
 
     References match as text inside string values, never inside object keys. A
     string that is exactly a reference matches first, then longer references
@@ -919,7 +929,8 @@ def _bind_assets(
     images = [_asset_image(r, request.assets[r]) for r in references]
     # A fresh random token, so text in the request does not hold a mark by chance.
     token = uuid.uuid4().hex
-    marks = {r: f"<asset {token} {i}>" for i, r in enumerate(references)}
+    name = name or (lambda i: f"<asset {token} {i}>")
+    marks = {r: name(i) for i, r in enumerate(references)}
     pattern = re.compile(
         "|".join(map(re.escape, sorted(references, key=len, reverse=True)))
     )
