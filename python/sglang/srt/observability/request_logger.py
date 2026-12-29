@@ -212,6 +212,9 @@ class RequestLogger:
             and obj.text is None
             and obj.input_ids is not None
             and tokenizer is not None
+            # The multimodal processor prefers text over input_ids, and decoded
+            # text can tokenize differently, which moves decision_layout spans.
+            and not obj.contains_mm_input()
         ):
             if obj.input_ids and isinstance(obj.input_ids[0], list):
                 # Prefill node warmup while PD disaggregated.

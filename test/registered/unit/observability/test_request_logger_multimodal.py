@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.observability import request_logger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -126,6 +126,15 @@ class TestRequestLoggerMultimodal(CustomTestCase):
                 "audio": {"count": 1, "payload_len": len(audio_url)},
             },
         )
+
+    def test_decoding_for_the_log_leaves_a_tokenized_media_request_alone(self):
+        tokenizer = mock.Mock()
+        tokenizer.decode.return_value = "decoded"
+        for image_data, expected in ((IMAGE_URL, None), (None, "decoded")):
+            req = EmbeddingReqInput(input_ids=[1, 2], image_data=image_data, rid="r")
+            req.normalize_batch_and_arguments()
+            _logger(level=2, fmt="json")[0].log_received_request(req, tokenizer)
+            self.assertEqual(req.text, expected)
 
 
 if __name__ == "__main__":
